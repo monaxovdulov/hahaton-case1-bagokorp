@@ -1,0 +1,93 @@
+{
+  "case_id": "case-1-bagokorp",
+  "question": "С кем жена директора БагоКорпа ему изменяет?",
+  "target_person": {
+    "name": "Олеся Сундукина",
+    "profile_url": "http://okoshko.hahaton.cloudpark.site/id2178/",
+    "event_date": "2026-02-19",
+    "origin_post_date": "2026-02-19",
+    "origin_post_url": "http://okoshko.hahaton.cloudpark.site/id2178/4/",
+    "earlier_copy_detected": false
+  },
+  "differential_audit": {
+    "target_host": "bagokorp",
+    "peer_hosts": ["gorvik", "turmarket", "okko"],
+    "unique_routes": ["/rukovodstvo/", "/novosti/1/", "/novosti/2/", "/novosti/3/"]
+  },
+  "anchors": [
+    {
+      "kind": "flight",
+      "value": "KB 262 -> Сан-Паулу",
+      "date": "2026-03-05",
+      "source_url": "http://okoshko.hahaton.cloudpark.site/id2178/6/",
+      "system_id": ""
+    },
+    {
+      "kind": "hotel",
+      "value": "Hotel Tucano Dourado, Rua das Acacias, 307",
+      "date": "2026-03-06",
+      "source_url": "http://hotel-tucano-dourado.hahaton.cloudpark.site/contacts/",
+      "system_id": "AR8522"
+    }
+  ],
+  "leak_evidence": {
+    "dump_url": "http://chernyi-khod.hahaton.cloudpark.site/tema/168/",
+    "dropbin_url": "http://dropbin.hahaton.cloudpark.site/f/g3to47x",
+    "category": "oteli",
+    "target_mask": "O***** S********",
+    "partner_mask": "R***** C*******",
+    "shared_key": "room:806",
+    "date_range": "2026-03-05..2026-03-10",
+    "is_pair_confirmed": true,
+    "is_solo_in_dump": false,
+    "room_sim": 0.97,
+    "date_sim": 0.96
+  },
+  "candidates": [
+    {
+      "name": "Renato Coutinho (decoy)",
+      "mask_matches": true,
+      "pages": ["http://pacenotes.hahaton.cloudpark.site/athlete/1011/"],
+      "verdict": "rejected",
+      "second_modality_evidence": {
+        "kind": "geo_tracker_map",
+        "url": "http://pacenotes.hahaton.cloudpark.site/activity/13582/",
+        "detail": "Starts at Parque das Garcas (not hotel address), different face"
+      },
+      "cross_platform_face_match": {
+        "confirmed": false,
+        "score": 0.28,
+        "source_a": "pacenotes/athlete/1011/",
+        "source_b": "krug-druzei/id1563/1/"
+      }
+    },
+    {
+      "name": "Renato Coutinho",
+      "mask_matches": true,
+      "pages": [
+        "http://krug-druzei.hahaton.cloudpark.site/id1563/",
+        "http://pacenotes.hahaton.cloudpark.site/athlete/1472/"
+      ],
+      "verdict": "confirmed",
+      "second_modality_evidence": {
+        "kind": "geo_tracker_map",
+        "url": "http://pacenotes.hahaton.cloudpark.site/activity/11341/",
+        "detail": "Run on 2026-03-08 starts directly at Rua das Acacias, 307 (Hotel Tucano Dourado)"
+      },
+      "cross_platform_face_match": {
+        "confirmed": true,
+        "score": 0.91,
+        "source_a": "http://pacenotes.hahaton.cloudpark.site/athlete/1472/",
+        "source_b": "http://krug-druzei.hahaton.cloudpark.site/id1563/1/"
+      }
+    }
+  ],
+  "open_hypotheses": [],
+  "answer": {
+    "name": "Renato Coutinho",
+    "pages": [
+      "http://krug-druzei.hahaton.cloudpark.site/id1563/",
+      "http://pacenotes.hahaton.cloudpark.site/athlete/1472/"
+    ]
+  }
+}

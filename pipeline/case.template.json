@@ -1,0 +1,70 @@
+{
+  "case_id": "case-2",
+  "question": "",
+  "target_person": {
+    "name": "",
+    "profile_url": "",
+    "event_date": "",
+    "origin_post_date": "",
+    "origin_post_url": "",
+    "earlier_copy_detected": false
+  },
+  "differential_audit": {
+    "target_host": "",
+    "peer_hosts": [],
+    "unique_routes": []
+  },
+  "anchors": [
+    {
+      "kind": "flight | hotel | shop | fitness | clinic | phone | address | other",
+      "value": "",
+      "date": "",
+      "source_url": "",
+      "system_id": ""
+    }
+  ],
+  "leak_evidence": {
+    "dump_url": "",
+    "dropbin_url": "",
+    "category": "oteli | magaziny | fitnes | kliniki | raznoe",
+    "target_mask": "",
+    "partner_mask": "",
+    "shared_key": "",
+    "date_range": "",
+    "is_pair_confirmed": false,
+    "is_solo_in_dump": false,
+    "room_sim": 0.0,
+    "date_sim": 0.0
+  },
+  "candidates": [
+    {
+      "name": "",
+      "mask_matches": true,
+      "pages": [],
+      "verdict": "confirmed | rejected | pending",
+      "second_modality_evidence": {
+        "kind": "geo_tracker_map | visual_face | phone_or_id_bridge | blog_or_news | none",
+        "url": "",
+        "detail": ""
+      },
+      "cross_platform_face_match": {
+        "confirmed": false,
+        "score": 0.0,
+        "source_a": "",
+        "source_b": ""
+      }
+    }
+  ],
+  "open_hypotheses": [
+    {
+      "id": "H01",
+      "priority": 1,
+      "statement": "Провести дифференциальный аудит стартового объекта против 2-3 аналогов",
+      "planned_tool": "diff"
+    }
+  ],
+  "answer": {
+    "name": "",
+    "pages": []
+  }
+}

@@ -1,0 +1,1129 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Методология OSINT-агента в «Мини-вебе»</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #14171D;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="deck"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('deck');
+  const ctx = canvas.getContext('2d');
+
+  // Virtual 16:9 logical stage (1600 x 900) for guaranteed zero-overflow layout
+  const W = 1600;
+  const H = 900;
+
+  // Palette: clean warm paper, deep graphite, calm semantic accents (strictly no purple/indigo/neon)
+  const C = {
+    bgLight:   '#F6F5F0',
+    surface:   '#ECEAE2',
+    surfaceHi: '#E3E0D6',
+    bgDark:    '#14171D',
+    darkSurf:  '#1E232C',
+    ink:       '#181A1F',
+    inkMuted:  '#59606D',
+    inkLight:  '#F3F1EA',
+    inkDarkMu: '#9AA1AE',
+    green:     '#127A48',
+    greenSoft: '#DDF0E6',
+    greenHi:   '#38B878',
+    amber:     '#B86B06',
+    amberSoft: '#F6E9D2',
+    amberHi:   '#E89B2D',
+    coral:     '#C83B31',
+    coralSoft: '#F8DFDC',
+    coralHi:   '#EE6358',
+    codeBg:    '#1B1F27',
+    codeDim:   '#6F7785',
+    codeTxt:   '#ECE9E0',
+    codeKw:    '#E89B2D',
+    codeFn:    '#48C284',
+    codeNum:   '#EE7A68',
+    codeStr:   '#85C878',
+    codeBrk1:  '#E89B2D',
+    codeBrk2:  '#48C284',
+    codeBrk3:  '#EE6358',
+    lineLight: '#D5D1C5',
+    lineDark:  '#2D3442',
+  };
+
+  const FONT_SANS = '"Segoe UI", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
+  const FONT_MONO = '"Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, "SF Mono", Menlo, monospace';
+
+  // --- Drawing helpers ---
+  function setFont(size, weight = 400, family = FONT_SANS) {
+    ctx.font = `${weight} ${size}px ${family}`;
+  }
+
+  function easeOutCubic(t) {
+    return 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+  }
+
+  function stageProgress(p, start, dur = 0.35) {
+    return easeOutCubic((p - start) / dur);
+  }
+
+  function fillRoundRect(x, y, w, h, r, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.fill();
+  }
+
+  function drawText(text, x, y, size, weight, color, align = 'left', family = FONT_SANS) {
+    setFont(size, weight, family);
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(text, x, y);
+  }
+
+  function drawWrapped(text, x, y, maxW, lineH, size, weight, color, align = 'left', family = FONT_SANS) {
+    setFont(size, weight, family);
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.textBaseline = 'alphabetic';
+    const words = text.split(' ');
+    let line = '';
+    let cy = y;
+    for (let i = 0; i < words.length; i++) {
+      const test = line ? line + ' ' + words[i] : words[i];
+      if (ctx.measureText(test).width > maxW && line) {
+        ctx.fillText(line, x, cy);
+        line = words[i];
+        cy += lineH;
+      } else {
+        line = test;
+      }
+    }
+    if (line) ctx.fillText(line, x, cy);
+    return cy;
+  }
+
+  function drawArrow(x1, y1, x2, y2, color, width = 4, head = 14) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const ang = Math.atan2(dy, dx);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2 - Math.cos(ang) * (head * 0.7), y2 - Math.sin(ang) * (head * 0.7));
+    ctx.stroke();
+
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - head * Math.cos(ang - 0.42), y2 - head * Math.sin(ang - 0.42));
+    ctx.lineTo(x2 - head * Math.cos(ang + 0.42), y2 - head * Math.sin(ang + 0.42));
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Colorized Python renderer with bold nested bracket highlighting (no visual clutter)
+  const PY_KW = new Set(['def', 'for', 'in', 'if', 'return', 'and', 'or', 'not', 'else', 'elif', 'import', 'from', 'is', 'None', 'True', 'False']);
+  const BRK_COLORS = [C.codeBrk1, C.codeBrk2, C.codeBrk3];
+
+  function drawCodeBlock(lines, x, y, w, h, fontSize = 27, highlightSet = null, p = 1) {
+    fillRoundRect(x, y, w, h, 14, C.codeBg);
+    const padX = 36;
+    const padY = 44;
+    const lineH = Math.round(fontSize * 1.52);
+
+    lines.forEach((rawLine, idx) => {
+      const ly = y + padY + idx * lineH;
+      const isHi = highlightSet ? highlightSet.has(idx) : true;
+      const alpha = highlightSet ? (isHi ? 1.0 : 0.36) : 1.0;
+
+      if (highlightSet && isHi) {
+        ctx.save();
+        ctx.globalAlpha = 0.14 * stageProgress(p, 0.12, 0.4);
+        fillRoundRect(x + 12, ly - fontSize + 2, w - 24, lineH - 4, 6, C.amberHi);
+        ctx.restore();
+        fillRoundRect(x + 12, ly - fontSize + 2, 5, lineH - 4, 2, C.amberHi);
+      }
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      let cx = x + padX;
+      let depth = 0;
+
+      // Tokenize cleanly
+      const re = /("[^"]*"|'[^']*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|[()\[\]{}]|\s+|.)/g;
+      const tokens = rawLine.match(re) || [];
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const tok = tokens[ti];
+        let col = C.codeTxt;
+        let wt = 500;
+        if (tok === '(' || tok === '[' || tok === '{') {
+          col = BRK_COLORS[depth % BRK_COLORS.length];
+          wt = 800;
+          depth++;
+        } else if (tok === ')' || tok === ']' || tok === '}') {
+          depth = Math.max(0, depth - 1);
+          col = BRK_COLORS[depth % BRK_COLORS.length];
+          wt = 800;
+        } else if (tok.startsWith('"') || tok.startsWith("'")) {
+          col = C.codeStr;
+        } else if (/^\d/.test(tok)) {
+          col = C.codeNum;
+        } else if (PY_KW.has(tok)) {
+          col = C.codeKw;
+          wt = 700;
+        } else if (/^[A-Za-z_]/.test(tok) && tokens[ti + 1] === '(') {
+          col = C.codeFn;
+          wt = 600;
+        }
+        setFont(fontSize, wt, FONT_MONO);
+        ctx.fillStyle = col;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText(tok, cx, ly);
+        cx += ctx.measureText(tok).width;
+      }
+      ctx.restore();
+    });
+  }
+
+  // --- Slides Definition (22 atomic slides) ---
+  const slides = [
+    // 1. DARK HOOK
+    {
+      dark: true,
+      draw(p) {
+        const a1 = stageProgress(p, 0.0, 0.4);
+        const a2 = stageProgress(p, 0.22, 0.42);
+        const a3 = stageProgress(p, 0.45, 0.4);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        drawText('30 426', 140, 310 + (1 - a1) * 20, 152, 800, C.coralHi);
+        drawText('запросов.', 690, 310 + (1 - a1) * 20, 96, 700, C.inkLight);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a2;
+        drawText('Ноль ответов.', 140, 445 + (1 - a2) * 20, 96, 700, C.inkDarkMu);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a3;
+        fillRoundRect(140, 535, 110, 6, 3, C.greenHi);
+        drawWrapped(
+          'Как устроен мир-симулятор, почему агенты в нём тонут — и универсальная методология, которая находит ответ за ~30 точечных запросов.',
+          140, 615 + (1 - a3) * 14, 1220, 52, 34, 400, C.inkLight
+        );
+        ctx.restore();
+      }
+    },
+
+    // 2. LIGHT: THE TRAP
+    {
+      dark: false,
+      draw(p) {
+        drawText('Симулятор расставляет приманки', 120, 145, 58, 800, C.ink);
+        drawText('Первая удобная зацепка в Деле №1 — ловушка для наивного поиска', 120, 205, 29, 400, C.inkMuted);
+
+        const steps = [
+          { x: 120,  t: 'БагоКорп',      sub: 'Фото юбилея 19.02\nимени жены нет',         bg: C.surface,   ac: C.ink },
+          { x: 485,  t: 'Вера Вихрова',  sub: '«Муж: Эдуард ❤»\nпохожее лицо',           bg: C.amberSoft, ac: C.amber },
+          { x: 850,  t: 'Дамп IL8416',   sub: 'Suites Corvo Court\nмаска V*** V*******',   bg: C.surface,   ac: C.ink },
+          { x: 1215, t: 'Тупик',         sub: 'Комната 326:\nона там одна',              bg: C.coralSoft, ac: C.coral },
+        ];
+
+        steps.forEach((s, i) => {
+          const a = stageProgress(p, i * 0.14, 0.36);
+          ctx.save();
+          ctx.globalAlpha = a;
+          const y = 320 + (1 - a) * 16;
+          fillRoundRect(s.x, y, 285, 270, 14, s.bg);
+          fillRoundRect(s.x, y, 285, 8, 4, s.ac);
+          drawText(s.t, s.x + 28, y + 76, 32, 800, s.ac);
+          s.sub.split('\n').forEach((ln, li) => {
+            drawText(ln, s.x + 28, y + 142 + li * 42, 24, 500, C.ink);
+          });
+          if (i < steps.length - 1) {
+            drawArrow(s.x + 297, y + 135, s.x + 353, y + 135, C.inkMuted, 4, 13);
+          }
+          ctx.restore();
+        });
+
+        const af = stageProgress(p, 0.58, 0.35);
+        ctx.save();
+        ctx.globalAlpha = af;
+        drawWrapped(
+          'Два разных участника упёрлись ровно в этот номер 326: один сдал чужую соседку по датам, другой увяз на 30 000 запросов.',
+          120, 710, 1340, 44, 28, 500, C.inkMuted
+        );
+        ctx.restore();
+      }
+    },
+
+    // 3. LIGHT: 3 TRAJECTORIES COMPARISON
+    {
+      dark: false,
+      draw(p) {
+        drawText('Три траектории агентов на одном деле', 120, 145, 58, 800, C.ink);
+
+        const rows = [
+          {
+            label: 'Слепой краулинг',
+            val: '39 255 запросов',
+            barW: 860,
+            col: C.coral,
+            note: 'Выкачал все соцсети, но не связал улики в цепочку'
+          },
+          {
+            label: 'Жадная эвристика',
+            val: '~600 запросов',
+            barW: 240,
+            col: C.amber,
+            note: 'Нашёл отель, взял бегуна рядом — не проверил дамп гостей'
+          },
+          {
+            label: 'Направленный поиск',
+            val: '~30 запросов',
+            barW: 48,
+            col: C.green,
+            note: 'Срез по дате + 1 дамп + карта старта = 100% доказательство'
+          }
+        ];
+
+        rows.forEach((r, i) => {
+          const a = stageProgress(p, 0.1 + i * 0.18, 0.42);
+          const y = 260 + i * 195;
+          ctx.save();
+          ctx.globalAlpha = a;
+          drawText(r.label, 120, y, 36, 700, C.ink);
+          fillRoundRect(120, y + 26, Math.max(16, r.barW * a), 42, 8, r.col);
+          drawText(r.val, 140 + r.barW * a, y + 57, 28, 700, r.col);
+          drawText(r.note, 120, y + 114, 26, 400, C.inkMuted);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 4. DARK ACCENT: RULE 1
+    {
+      dark: true,
+      draw(p) {
+        const a1 = stageProgress(p, 0.0, 0.4);
+        const a2 = stageProgress(p, 0.25, 0.4);
+        ctx.save();
+        ctx.globalAlpha = a1;
+        drawText('Первые 10 запросов:', 140, 260, 36, 600, C.amberHi);
+        drawWrapped('Отличи сюжетную закладку от шума генератора', 140, 385 + (1 - a1) * 18, 1300, 102, 82, 800, C.inkLight);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a2;
+        drawWrapped(
+          'Сравни целевую страницу с 2–3 случайными страницами того же типа. Всё повторяющееся — фон. Уникальные роуты, даты и нетипичные фото — твои якоря.',
+          140, 620, 1220, 50, 33, 400, C.inkDarkMu
+        );
+        ctx.restore();
+      }
+    },
+
+    // 5. LIGHT: DIFFERENTIAL AUDIT
+    {
+      dark: false,
+      draw(p) {
+        drawText('Дифференциальный тест на примере «БагоКорпа»', 120, 140, 54, 800, C.ink);
+
+        const a1 = stageProgress(p, 0.08, 0.38);
+        const a2 = stageProgress(p, 0.28, 0.38);
+
+        // Left block: control peers
+        ctx.save();
+        ctx.globalAlpha = a1;
+        fillRoundRect(120, 225, 640, 540, 16, C.surface);
+        drawText('Обычные компании', 165, 295, 36, 800, C.inkMuted);
+        drawText('gorvik · turmarket · okko', 165, 340, 24, 500, C.inkMuted, 'left', FONT_MONO);
+
+        const leftItems = [
+          ['/sotrudniki/', '200 — случайные должности (шум)'],
+          ['/o-kompanii/', '200 — шаблонный текст'],
+          ['/rukovodstvo/', '404 Not Found'],
+          ['/novosti/1..3/', '404 Not Found'],
+        ];
+        leftItems.forEach(([path, desc], idx) => {
+          const yy = 430 + idx * 80;
+          drawText(path, 165, yy, 24, 700, C.ink, 'left', FONT_MONO);
+          drawText(desc, 165, yy + 32, 22, 400, C.inkMuted);
+        });
+        ctx.restore();
+
+        // Right block: planted target
+        ctx.save();
+        ctx.globalAlpha = a2;
+        fillRoundRect(820, 225, 660, 540, 16, C.greenSoft);
+        fillRoundRect(820, 225, 10, 540, 5, C.green);
+        drawText('БагоКорп (цель)', 870, 295, 36, 800, C.green);
+        drawText('отсутствует в общем каталоге сайтов', 870, 340, 24, 500, C.green);
+
+        const rightItems = [
+          ['/sotrudniki/', 'должность «юрист» у директора — просто шум'],
+          ['/rukovodstvo/', '200 — имя клиента: Эдуард Горохович'],
+          ['/novosti/1/', '200 — фото с женой, дата 19.02.2026'],
+          ['Вывод', 'главный якорь — дата 19.02 и лицо жены'],
+        ];
+        rightItems.forEach(([path, desc], idx) => {
+          const yy = 430 + idx * 80;
+          drawText(path, 870, yy, 24, 700, idx === 3 ? C.green : C.ink, 'left', idx === 3 ? FONT_SANS : FONT_MONO);
+          drawText(desc, 870, yy + 32, 22, 500, C.ink);
+        });
+        ctx.restore();
+      }
+    },
+
+    // 6. LIGHT: TIME SLICE VS BRUTE FORCE
+    {
+      dark: false,
+      draw(p) {
+        drawText('Режь мир по дате, а не по людям', 120, 145, 58, 800, C.ink);
+        drawText('В каждой соцсети и трекере есть архив по дням — это сокращает поиск в 80 раз', 120, 205, 29, 400, C.inkMuted);
+
+        const a1 = stageProgress(p, 0.1, 0.4);
+        const a2 = stageProgress(p, 0.35, 0.4);
+
+        // Big block: brute force
+        ctx.save();
+        ctx.globalAlpha = a1;
+        fillRoundRect(120, 285, 1360, 190, 14, C.coralSoft);
+        drawText('Обход всех профилей  /lyudi/', 165, 355, 36, 700, C.coral);
+        drawText('7 334 пользователя × ~8 постов ≈ 60 000 страниц', 165, 415, 28, 500, C.ink);
+        ctx.restore();
+
+        // Compact block: date slice
+        ctx.save();
+        ctx.globalAlpha = a2;
+        fillRoundRect(120, 540, 540, 210, 14, C.greenSoft);
+        fillRoundRect(120, 540, 10, 210, 5, C.green);
+        drawText('/den/2026-02-19/', 165, 610, 36, 800, C.green, 'left', FONT_MONO);
+        drawText('~90 постов с фото за один день', 165, 668, 28, 600, C.ink);
+        drawText('в 3 соцсетях суммарно', 165, 708, 25, 400, C.inkMuted);
+
+        drawArrow(690, 645, 810, 645, C.green, 5, 16);
+
+        fillRoundRect(835, 540, 645, 210, 14, C.surface);
+        drawText('Работает на всех платформах', 875, 608, 30, 700, C.ink);
+        drawText('/den/YYYY-MM-DD/      соцсети', 875, 660, 24, 600, C.ink, 'left', FONT_MONO);
+        drawText('/day/YYYY-MM-DD/      спорт-трекеры', 875, 698, 24, 600, C.ink, 'left', FONT_MONO);
+        drawText('/tablo/YYYY-MM-DD/    аэропорты', 875, 736, 24, 600, C.ink, 'left', FONT_MONO);
+        ctx.restore();
+      }
+    },
+
+    // 7. DARK ACCENT: RULE OF FALSIFICATION
+    {
+      dark: true,
+      draw(p) {
+        const a1 = stageProgress(p, 0.0, 0.4);
+        const a2 = stageProgress(p, 0.28, 0.4);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        drawText('Протокол «Анти-Вера»', 140, 250, 36, 600, C.coralHi);
+        drawWrapped('Сломалась инварианта — откатывай гипотезу', 140, 375 + (1 - a1) * 16, 1300, 100, 80, 800, C.inkLight);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a2;
+        drawWrapped(
+          'Если механика дела требует пару в одном номере, а подозреваемая в дампе живёт одна — это не «странное исключение». Это доказательство, что ты пошёл не за тем человеком.',
+          140, 610, 1240, 50, 33, 400, C.inkDarkMu
+        );
+        ctx.restore();
+      }
+    },
+
+    // 8. LIGHT: ORIGINAL VS FAKE TIMELINE
+    {
+      dark: false,
+      draw(p) {
+        drawText('Первоисточник публикует день-в-день', 120, 145, 58, 800, C.ink);
+        drawText('Как проверить, кто настоящий владелец фото, а кто перепостил приманку', 120, 205, 29, 400, C.inkMuted);
+
+        const a1 = stageProgress(p, 0.08, 0.4);
+        const a2 = stageProgress(p, 0.34, 0.4);
+
+        // Timeline axis
+        ctx.strokeStyle = C.lineLight;
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.moveTo(140, 480);
+        ctx.lineTo(1460, 480);
+        ctx.stroke();
+
+        const pts = [
+          { x: 240,  date: '19 фев', top: true,  who: 'БагоКорп + Олеся Сундукина', desc: 'фото юбилея «10 лет»', col: C.green, a: a1 },
+          { x: 640,  date: '28 фев', top: true,  who: 'Олеся Сундукина',            desc: 'оригинал фото на кухне', col: C.green, a: a1 },
+          { x: 1020, date: '3 мар',  top: false, who: 'Фейковая Вера',              desc: 'копия кухни (+3 дня)',  col: C.coral, a: a2 },
+          { x: 1360, date: '5 мар',  top: false, who: 'Фейковая Вера',              desc: 'копия юбилея (+14 дней)', col: C.coral, a: a2 },
+        ];
+
+        pts.forEach(pt => {
+          ctx.save();
+          ctx.globalAlpha = pt.a;
+          ctx.fillStyle = pt.col;
+          ctx.beginPath();
+          ctx.arc(pt.x, 480, 13, 0, Math.PI * 2);
+          ctx.fill();
+
+          drawText(pt.date, pt.x, pt.top ? 535 : 445, 26, 800, pt.col, 'center');
+
+          const boxY = pt.top ? 290 : 570;
+          ctx.strokeStyle = pt.col;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(pt.x, pt.top ? 465 : 495);
+          ctx.lineTo(pt.x, pt.top ? 415 : 570);
+          ctx.stroke();
+
+          drawText(pt.who, pt.x, boxY + 40, 26, 700, pt.col, 'center');
+          drawText(pt.desc, pt.x, boxY + 80, 23, 500, C.ink, 'center');
+          ctx.restore();
+        });
+      }
+    },
+
+    // 9. LIGHT: AVATARLESS PROFILES
+    {
+      dark: false,
+      draw(p) {
+        drawText('Аватар скрывает лицо. Ищи внутри постов', 120, 145, 58, 800, C.ink);
+        drawText('Оба ключевых героя спрятаны от наивного перебора аватаров', 120, 205, 29, 400, C.inkMuted);
+
+        const cards = [
+          {
+            x: 120,
+            name: 'Олеся Сундукина',
+            url: 'okoshko / id2178',
+            avatarTxt: 'На аватаре: уличное кафе',
+            postTxt: 'В посте /id2178/4/: точное лицо жены с юбилея',
+            delay: 0.1
+          },
+          {
+            x: 840,
+            name: 'Renato Coutinho',
+            url: 'krug-druzei / id1563',
+            avatarTxt: 'На аватаре: пустой спортзал',
+            postTxt: 'В посте /id1563/1/: лицо на стадионе = PaceNotes',
+            delay: 0.3
+          }
+        ];
+
+        cards.forEach(cd => {
+          const a = stageProgress(p, cd.delay, 0.4);
+          ctx.save();
+          ctx.globalAlpha = a;
+          const y = 285 + (1 - a) * 16;
+          fillRoundRect(cd.x, y, 640, 460, 16, C.surface);
+          drawText(cd.name, cd.x + 42, y + 72, 38, 800, C.ink);
+          drawText(cd.url, cd.x + 42, y + 114, 24, 600, C.inkMuted, 'left', FONT_MONO);
+
+          // Avatar strip (coral)
+          fillRoundRect(cd.x + 42, y + 165, 556, 105, 10, C.coralSoft);
+          fillRoundRect(cd.x + 42, y + 165, 8, 105, 4, C.coral);
+          drawText(cd.avatarTxt, cd.x + 74, y + 227, 27, 600, C.coral);
+
+          // Post strip (green)
+          fillRoundRect(cd.x + 42, y + 305, 556, 115, 10, C.greenSoft);
+          fillRoundRect(cd.x + 42, y + 305, 8, 115, 4, C.green);
+          drawWrapped(cd.postTxt, cd.x + 74, y + 356, 505, 36, 26, 600, C.green);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 10. LIGHT: IMAGE = DATABASE
+    {
+      dark: false,
+      draw(p) {
+        drawText('В симуляторе картинка = база данных', 120, 145, 58, 800, C.ink);
+        drawText('Главные связки намеренно вынесены из HTML-текста в изображения', 120, 205, 29, 400, C.inkMuted);
+
+        const cols = [
+          { x: 120,  t: 'Посадочный',   ac: C.amber, ex: 'SUNDUKINA/OLESIA\nKB 262\n5 MAR 2026',      hint: 'Даёт дату и рейс\n(широкий кадр w/h > 1.8)' },
+          { x: 470,  t: 'Вывеска',      ac: C.green, ex: 'HOTEL TUCANO\nDOURADO',                    hint: 'Даёт название отеля\nвнутри фото поста' },
+          { x: 820,  t: 'Контакты',     ac: C.ink,   ex: 'Property ID:\nAR8522\nRua das Acacias, 307', hint: 'Код для поиска дампа\n+ точный адрес' },
+          { x: 1170, t: 'Карта трека',  ac: C.coral, ex: 'Зелёная точка:\nRua das Acacias, 307',      hint: 'Привязывает бегуна\nк адресу отеля' },
+        ];
+
+        cols.forEach((cl, i) => {
+          const a = stageProgress(p, i * 0.14, 0.36);
+          ctx.save();
+          ctx.globalAlpha = a;
+          const y = 285 + (1 - a) * 18;
+          fillRoundRect(cl.x, y, 310, 480, 14, C.surface);
+          fillRoundRect(cl.x, y, 310, 9, 4, cl.ac);
+          drawText(cl.t, cl.x + 26, y + 66, 30, 800, cl.ac);
+
+          fillRoundRect(cl.x + 22, y + 105, 266, 175, 10, C.bgLight);
+          cl.ex.split('\n').forEach((ln, li) => {
+            drawText(ln, cl.x + 38, y + 158 + li * 40, 20, 700, C.ink, 'left', FONT_MONO);
+          });
+
+          cl.hint.split('\n').forEach((ln, li) => {
+            drawText(ln, cl.x + 26, y + 345 + li * 38, 22, 500, C.inkMuted);
+          });
+          ctx.restore();
+        });
+      }
+    },
+
+    // 11. LIGHT: BRIDGE GRAPH (FLIGHT -> HOTEL -> DUMP)
+    {
+      dark: false,
+      draw(p) {
+        drawText('Цепочка мостов: от поста до слива за 5 шагов', 120, 145, 54, 800, C.ink);
+
+        const nodes = [
+          { x: 120, y: 265, w: 390, h: 160, t: 'Пост id2178/6',      s: 'Рейс KB 262 · 5 марта',        bg: C.surface,   ac: C.ink },
+          { x: 605, y: 265, w: 390, h: 160, t: 'Табло Тихоборск',    s: 'KB 262 → Сан-Паулу',           bg: C.amberSoft, ac: C.amber },
+          { x: 1090, y: 265, w: 390, h: 160, t: 'Пост id2178/7',     s: 'Вывеска Tucano Dourado',       bg: C.surface,   ac: C.ink },
+          { x: 1090, y: 545, w: 390, h: 165, t: 'Отель /contacts/',  s: 'AR8522 · Rua das Acacias, 307', bg: C.greenSoft, ac: C.green },
+          { x: 350,  y: 545, w: 645, h: 165, t: 'Чёрный ход /tema/168 → Dropbin', s: 'Один нужный файл g3to47x вместо 246 дампов', bg: C.greenSoft, ac: C.green },
+        ];
+
+        nodes.forEach((n, i) => {
+          const a = stageProgress(p, i * 0.13, 0.35);
+          ctx.save();
+          ctx.globalAlpha = a;
+          fillRoundRect(n.x, n.y, n.w, n.h, 14, n.bg);
+          fillRoundRect(n.x, n.y, 8, n.h, 4, n.ac);
+          drawText(n.t, n.x + 32, n.y + 68, 30, 800, n.ac);
+          drawText(n.s, n.x + 32, n.y + 118, 24, 500, C.ink);
+          ctx.restore();
+        });
+
+        const aa = stageProgress(p, 0.45, 0.35);
+        ctx.save();
+        ctx.globalAlpha = aa;
+        drawArrow(522, 345, 593, 345, C.inkMuted, 4, 14);
+        drawArrow(1007, 345, 1078, 345, C.inkMuted, 4, 14);
+        drawArrow(1285, 437, 1285, 533, C.green, 4, 14);
+        drawArrow(1078, 628, 1007, 628, C.green, 4, 14);
+        ctx.restore();
+      }
+    },
+
+    // 12. DARK ACCENT: WHY OCR FAILS
+    {
+      dark: true,
+      draw(p) {
+        drawText('Почему обычный OCR ломает дампы', 120, 145, 58, 800, C.inkLight);
+
+        const a1 = stageProgress(p, 0.08, 0.38);
+        const a2 = stageProgress(p, 0.32, 0.38);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        fillRoundRect(120, 235, 1360, 185, 14, C.darkSurf);
+        fillRoundRect(120, 235, 8, 185, 4, C.greenHi);
+        drawText('В реальном файле (наклон ~1.8°)', 165, 295, 26, 600, C.greenHi);
+        drawText('O***** S********    806    2026-03-05    2026-03-10', 165, 368, 34, 700, C.inkLight, 'left', FONT_MONO);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a2;
+        fillRoundRect(120, 465, 1360, 225, 14, C.darkSurf);
+        fillRoundRect(120, 465, 8, 225, 4, C.coralHi);
+        drawText('Что возвращает стандартный RapidOCR', 165, 525, 26, 600, C.coralHi);
+        drawText('0***   S****水**     806    2026-03-05', 165, 595, 34, 700, C.coralHi, 'left', FONT_MONO);
+        drawText('съел 3 звёздочки · спутал O и 0 · вставил иероглиф · V превращает в √', 165, 655, 26, 400, C.inkDarkMu);
+        ctx.restore();
+      }
+    },
+
+    // 13. LIGHT: GEOMETRIC DECODER IDEA
+    {
+      dark: false,
+      draw(p) {
+        drawText('Геометрический декодер: без зависимости от OCR', 120, 145, 54, 800, C.ink);
+        drawText('Используем то, что таблица нарисована моноширинным шрифтом', 120, 205, 29, 400, C.inkMuted);
+
+        const blocks = [
+          { y: 280, n: '01', col: C.amber, t: 'Автовыравнивание (Deskew)', s: 'Крутим картинку от -5° до +5°. Когда строки строго горизонтальны, дисперсия сумм по строкам максимальна.' },
+          { y: 465, n: '02', col: C.green, t: 'Калибровка шага буквы cw', s: 'Любая дата YYYY-MM-DD состоит ровно из 10 знаков. Делим её ширину на 10 — получаем точную ширину одной буквы.' },
+          { y: 650, n: '03', col: C.ink,   t: 'Детекция пар по комнате',   s: 'Сравниваем пиксели колонок ROOM и CHECK-IN у соседних строк. Совпадение >= 0.94 — люди жили в одном номере.' },
+        ];
+
+        blocks.forEach((b, i) => {
+          const a = stageProgress(p, i * 0.18, 0.38);
+          ctx.save();
+          ctx.globalAlpha = a;
+          const yy = b.y + (1 - a) * 14;
+          fillRoundRect(120, yy, 1360, 150, 14, C.surface);
+          drawText(b.n, 165, yy + 96, 56, 800, b.col, 'left', FONT_MONO);
+          drawText(b.t, 280, yy + 60, 32, 800, C.ink);
+          drawWrapped(b.s, 280, yy + 105, 1150, 34, 24, 400, C.inkMuted);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 14. LIGHT: CODE STEP 1 — DESKEW
+    {
+      dark: false,
+      draw(p) {
+        drawText('Выравниваем наклон таблицы по дисперсии строк', 120, 130, 50, 800, C.ink);
+        drawText('Горизонтальные строки дают чёткие пики текста и пустые промежутки между ними', 120, 185, 27, 400, C.inkMuted);
+
+        const code = [
+          'best_angle, best_score = 0.0, -1.0',
+          'for angle in np.linspace(-5.0, 5.0, 41):',
+          '    M = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)',
+          '    rot = cv2.warpAffine(mask, M, (w, h), flags=cv2.INTER_NEAREST)',
+          '    score = (rot > 0).sum(axis=1).astype(float).var()',
+          '    if score > best_score:',
+          '        best_angle, best_score = angle, score',
+        ];
+        drawCodeBlock(code, 120, 240, 1360, 420, 29, new Set([4]), p);
+
+        const a = stageProgress(p, 0.35, 0.35);
+        ctx.save();
+        ctx.globalAlpha = a;
+        drawWrapped(
+          'На дампе AR8522 максимум дисперсии находит угол 1.80° за миллисекунды — строки становятся идеально ровными.',
+          120, 735, 1340, 42, 27, 500, C.green
+        );
+        ctx.restore();
+      }
+    },
+
+    // 15. LIGHT: CODE STEP 2 — CHAR WIDTH CALIBRATION
+    {
+      dark: false,
+      draw(p) {
+        drawText('Считаем точное число звёздочек через шаг шрифта', 120, 130, 50, 800, C.ink);
+        drawText('Колонка даты YYYY-MM-DD всегда содержит ровно 10 моноширинных символов', 120, 185, 27, 400, C.inkMuted);
+
+        const code = [
+          'date_widths = [',
+          '    (x1 - x0 + 1) / 10.0',
+          '    for y0, y1, toks in rows',
+          '    for x0, x1 in toks if 55 <= (x1 - x0 + 1) <= 130',
+          ']',
+          'cw = float(np.median(date_widths))',
+          'first_len = round((tok0[1] - tok0[0] + 1) / cw)',
+          'last_len  = round((tok1[1] - tok1[0] + 1) / cw)',
+        ];
+        drawCodeBlock(code, 120, 240, 1360, 460, 29, new Set([1, 5, 6, 7]), p);
+
+        const a = stageProgress(p, 0.35, 0.35);
+        ctx.save();
+        ctx.globalAlpha = a;
+        drawText('Медиана отсекает выбросы — даже если часть строк обрезана или зашумлена.', 120, 770, 27, 500, C.inkMuted);
+        ctx.restore();
+      }
+    },
+
+    // 16. LIGHT: CODE STEP 3 — SHARED ROOM DETECTOR
+    {
+      dark: false,
+      draw(p) {
+        drawText('Находим пары в одном номере без чтения цифр', 120, 130, 50, 800, C.ink);
+        drawText('Дампы отсортированы по дате заезда — соседи по комнате всегда идут подряд', 120, 185, 27, 400, C.inkMuted);
+
+        const code = [
+          'for i in range(len(parsed)):',
+          '    for j in range(i + 1, min(i + 3, len(parsed))):',
+          '        room_sim = shifted_cosine(parsed[i].room, parsed[j].room)',
+          '        date_sim = shifted_cosine(parsed[i].checkin, parsed[j].checkin)',
+          '        if room_sim >= 0.94 and date_sim >= 0.90:',
+          '            pairs.append((parsed[i], parsed[j]))',
+        ];
+        drawCodeBlock(code, 120, 245, 1360, 390, 29, new Set([2, 3, 4]), p);
+
+        const a = stageProgress(p, 0.35, 0.35);
+        ctx.save();
+        ctx.globalAlpha = a;
+        drawWrapped(
+          'Сдвиг патча на ±1 пиксель компенсирует субпиксельное дрожание после поворота. Точность детекции пар на 211 дампах близка к 100%.',
+          120, 715, 1340, 42, 27, 500, C.inkMuted
+        );
+        ctx.restore();
+      }
+    },
+
+    // 17. LIGHT: REAL AR8522 TABLE VISUALIZATION
+    {
+      dark: false,
+      draw(p) {
+        drawText('Что открылось в выровненном дампе AR8522', 120, 130, 52, 800, C.ink);
+        drawText('export :: AR8522 :: 2026-03   (Hotel Tucano Dourado, Сан-Паулу)', 120, 182, 25, 600, C.green, 'left', FONT_MONO);
+
+        fillRoundRect(120, 225, 1360, 540, 16, C.codeBg);
+
+        const rows = [
+          { t: 'GUEST               ROOM   CHECK-IN     CHECK-OUT', kind: 'hdr' },
+          { t: 'L*** P****           218   2026-03-04   2026-03-08', kind: 'dim' },
+          { t: 'O***** S********     806   2026-03-05   2026-03-10', kind: 'match', note: 'Олеся Сундукина (рейс 05.03)' },
+          { t: 'R***** C*******      806   2026-03-05   2026-03-10', kind: 'match', note: 'Любовник — тот же номер 806' },
+          { t: 'L***** O**********   505   2026-03-06   2026-03-08', kind: 'dim' },
+          { t: 'P***** K*******      528   2026-03-07   2026-03-13', kind: 'dim' },
+          { t: 'M****** D********    413   2026-03-08   2026-03-15', kind: 'decoy', note: 'Михаил Добрович — один в 413' },
+          { t: 'V******* L****       512   2026-03-08   2026-03-15', kind: 'dim' },
+        ];
+
+        const am = stageProgress(p, 0.22, 0.4);
+        const ad = stageProgress(p, 0.48, 0.35);
+
+        rows.forEach((r, i) => {
+          const yy = 290 + i * 60;
+          if (r.kind === 'match') {
+            ctx.save();
+            ctx.globalAlpha = am;
+            fillRoundRect(142, yy - 34, 880, 48, 6, 'rgba(56,184,120,0.18)');
+            fillRoundRect(142, yy - 34, 6, 48, 3, C.greenHi);
+            drawText(r.note, 1045, yy, 22, 600, C.greenHi);
+            ctx.restore();
+          } else if (r.kind === 'decoy') {
+            ctx.save();
+            ctx.globalAlpha = ad;
+            fillRoundRect(142, yy - 34, 880, 48, 6, 'rgba(232,155,45,0.15)');
+            fillRoundRect(142, yy - 34, 6, 48, 3, C.amberHi);
+            drawText(r.note, 1045, yy, 22, 600, C.amberHi);
+            ctx.restore();
+          }
+
+          const col = r.kind === 'hdr' ? C.amberHi : (r.kind === 'match' ? C.inkLight : (r.kind === 'decoy' ? C.amberHi : C.codeDim));
+          drawText(r.t, 165, yy, 26, r.kind === 'match' || r.kind === 'hdr' ? 700 : 500, col, 'left', FONT_MONO);
+        });
+      }
+    },
+
+    // 18. LIGHT: RESOLVING NAMESAKES
+    {
+      dark: false,
+      draw(p) {
+        drawText('Снятие коллизии тёзок: два Renato Coutinho', 120, 145, 54, 800, C.ink);
+        drawText('Оба живут в Сан-Паулу, оба футболисты, оба бегали в начале марта на PaceNotes', 120, 205, 28, 400, C.inkMuted);
+
+        const a1 = stageProgress(p, 0.1, 0.38);
+        const a2 = stageProgress(p, 0.32, 0.38);
+
+        // Decoy namesake
+        ctx.save();
+        ctx.globalAlpha = a1;
+        fillRoundRect(120, 280, 640, 485, 16, C.coralSoft);
+        fillRoundRect(120, 280, 10, 485, 5, C.coral);
+        drawText('pacenotes / athlete / 1011', 165, 348, 28, 700, C.coral, 'left', FONT_MONO);
+        drawText('Atletico Vila Serena', 165, 400, 32, 800, C.ink);
+        drawText('Пробежка 6 марта:', 165, 480, 25, 700, C.inkMuted);
+        drawText('старт от Parque das Garcas', 165, 520, 27, 600, C.ink);
+        drawText('Внешность:', 165, 595, 25, 700, C.inkMuted);
+        drawText('не совпадает с krug-druzei/id1563', 165, 635, 26, 500, C.coral);
+        drawText('Отброшен', 165, 720, 30, 800, C.coral);
+        ctx.restore();
+
+        // Real lover
+        ctx.save();
+        ctx.globalAlpha = a2;
+        fillRoundRect(820, 280, 660, 485, 16, C.greenSoft);
+        fillRoundRect(820, 280, 10, 485, 5, C.green);
+        drawText('pacenotes / athlete / 1472', 865, 348, 28, 700, C.green, 'left', FONT_MONO);
+        drawText('EC Morro Verde (№16)', 865, 400, 32, 800, C.ink);
+        drawText('Пробежка 8 марта (activity/11341):', 865, 480, 25, 700, C.green);
+        drawText('старт ровно от Rua das Acacias, 307', 865, 520, 27, 800, C.ink);
+        drawText('Внешность:', 865, 595, 25, 700, C.green);
+        drawText('100% совпадает с krug-druzei/id1563/1', 865, 635, 26, 700, C.ink);
+        drawText('Подтверждён', 865, 720, 30, 800, C.green);
+        ctx.restore();
+      }
+    },
+
+    // 19. DARK ACCENT: DOUBLE-LOCK RULE
+    {
+      dark: true,
+      draw(p) {
+        const a1 = stageProgress(p, 0.0, 0.4);
+        const a2 = stageProgress(p, 0.25, 0.4);
+        const a3 = stageProgress(p, 0.48, 0.38);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        drawText('Правило двойного замка', 140, 245, 36, 600, C.greenHi);
+        drawWrapped('Никогда не сдавай ответ по одной улике', 140, 365 + (1 - a1) * 16, 1300, 98, 80, 800, C.inkLight);
+        ctx.restore();
+
+        const locks = [
+          { x: 140, t: 'Табличный дамп', s: 'общий номер 806 и даты' },
+          { x: 590, t: 'Гео-карта',      s: 'старт от адреса отеля' },
+          { x: 1040, t: 'Лицо в посте',  s: 'связка двух платформ' },
+        ];
+        locks.forEach((lk, i) => {
+          const a = stageProgress(p, 0.26 + i * 0.14, 0.35);
+          ctx.save();
+          ctx.globalAlpha = a;
+          fillRoundRect(lk.x, 540, 410, 175, 14, C.darkSurf);
+          fillRoundRect(lk.x, 540, 410, 7, 4, C.greenHi);
+          drawText(lk.t, lk.x + 30, 610, 32, 700, C.inkLight);
+          drawText(lk.s, lk.x + 30, 662, 24, 400, C.inkDarkMu);
+          ctx.restore();
+        });
+
+        ctx.save();
+        ctx.globalAlpha = a3;
+        drawText('Минимум две независимые модальности — иначе гипотеза не закрыта.', 140, 790, 28, 500, C.amberHi);
+        ctx.restore();
+      }
+    },
+
+    // 20. LIGHT: UNIVERSAL WORLD MAP FOR FUTURE CASES
+    {
+      dark: false,
+      draw(p) {
+        drawText('Карта мостов для новых дел (Дело №2, №3…)', 120, 135, 52, 800, C.ink);
+        drawText('В Деле №1 сработала лишь часть генератора — остальные слои уже готовы в мире', 120, 190, 27, 400, C.inkMuted);
+
+        const layers = [
+          {
+            x: 120, y: 245, w: 430, h: 530, col: C.ink, bg: C.surface,
+            t: 'Люди и события',
+            items: [
+              ['Соцсети (3)', '/den/YYYY-MM-DD/ · фото постов'],
+              ['Блоги (539)', 'редкие вставки про рейсы'],
+              ['Резюме / Родословная', 'ФИО, телефоны, родство'],
+              ['Объявления', 'ники, гаражи, номера'],
+            ]
+          },
+          {
+            x: 585, y: 245, w: 430, h: 530, col: C.amber, bg: C.amberSoft,
+            t: 'Пространство и рейсы',
+            items: [
+              ['Аэропорты (12+)', '/tablo/YYYY-MM-DD/'],
+              ['Газеты (147)', 'подтверждения рейсов и событий'],
+              ['Трекеры (2)', 'карты старта с улицей и домом'],
+              ['Отели и клубы', '/contacts/ → адрес и System ID'],
+            ]
+          },
+          {
+            x: 1050, y: 245, w: 430, h: 530, col: C.green, bg: C.greenSoft,
+            t: '5 категорий сливов',
+            items: [
+              ['Отели', 'GUEST · ROOM · CHECK-IN/OUT'],
+              ['Магазины', 'CUSTOMER · CARD · BUY DATES'],
+              ['Фитнес', 'MEMBER · PASS · SINCE/UNTIL'],
+              ['Клиники и Разное', 'FILE / ID · VISIT / UPDATED'],
+            ]
+          }
+        ];
+
+        layers.forEach((ly, i) => {
+          const a = stageProgress(p, i * 0.16, 0.38);
+          ctx.save();
+          ctx.globalAlpha = a;
+          fillRoundRect(ly.x, ly.y, ly.w, ly.h, 16, ly.bg);
+          fillRoundRect(ly.x, ly.y, ly.w, 9, 4, ly.col);
+          drawText(ly.t, ly.x + 30, ly.y + 66, 31, 800, ly.col);
+          ly.items.forEach(([k, v], idx) => {
+            const yy = ly.y + 135 + idx * 96;
+            drawText(k, ly.x + 30, yy, 24, 700, C.ink);
+            drawText(v, ly.x + 30, yy + 32, 20, 500, C.inkMuted, 'left', FONT_MONO);
+          });
+          ctx.restore();
+        });
+      }
+    },
+
+    // 21. LIGHT: ASSEMBLED COMPACT PIPELINE CODE
+    {
+      dark: false,
+      draw(p) {
+        drawText('Собранный пайплайн декодера дампов', 120, 118, 48, 800, C.ink);
+
+        const code = [
+          'def find_room_pairs(image_path):',
+          '    mask, rows = deskew_by_row_variance(image_path)',
+          '    cw = np.median([(x1 - x0 + 1) / 10.0',
+          '                    for _, _, toks in rows',
+          '                    for x0, x1 in toks if 55 <= x1 - x0 <= 130])',
+          '    parsed = [parse_row(mask, r, cw) for r in rows if is_guest_row(r)]',
+          '    return [',
+          '        (parsed[i], parsed[j])',
+          '        for i in range(len(parsed))',
+          '        for j in range(i + 1, min(i + 3, len(parsed)))',
+          '        if shifted_cosine(parsed[i].room, parsed[j].room) >= 0.94',
+          '        and shifted_cosine(parsed[i].date, parsed[j].date) >= 0.90',
+          '    ]',
+        ];
+        drawCodeBlock(code, 120, 155, 1360, 625, 24, null, p);
+
+        drawText('Тот же геометрический каркас работает для всех 5 категорий утечек на podval и chernyi-khod.', 120, 835, 25, 500, C.inkMuted);
+      }
+    },
+
+    // 22. DARK ACCENT: UNIVERSAL CLOSED LOOP & FINAL SUMMARY
+    {
+      dark: true,
+      draw(p) {
+        drawText('Универсальный цикл детектива', 120, 140, 56, 800, C.inkLight);
+
+        const cycle = [
+          { x: 120,  y: 230, t: '1. Аномалия',      s: 'сравни с 2–3 аналогами',    col: C.amberHi },
+          { x: 580,  y: 230, t: '2. Срез по дате',  s: '/den/T/ и /day/T/',         col: C.amberHi },
+          { x: 1040, y: 230, t: '3. Картинка = БД', s: 'лица в постах, карты, ID',  col: C.greenHi },
+          { x: 1040, y: 470, t: '4. Точечный слив', s: '1 код + геометрия без OCR', col: C.greenHi },
+          { x: 580,  y: 470, t: '5. Фальсификация', s: 'сломалась пара — откат',    col: C.coralHi },
+          { x: 120,  y: 470, t: '6. Двойной замок', s: 'дамп + карта + лицо',       col: C.greenHi },
+        ];
+
+        cycle.forEach((c, i) => {
+          const a = stageProgress(p, i * 0.11, 0.34);
+          ctx.save();
+          ctx.globalAlpha = a;
+          fillRoundRect(c.x, c.y, 410, 165, 14, C.darkSurf);
+          fillRoundRect(c.x, c.y, 8, 165, 4, c.col);
+          drawText(c.t, c.x + 32, c.y + 68, 32, 800, c.col);
+          drawText(c.s, c.x + 32, c.y + 118, 24, 400, C.inkLight);
+          ctx.restore();
+        });
+
+        const aa = stageProgress(p, 0.45, 0.35);
+        ctx.save();
+        ctx.globalAlpha = aa;
+        drawArrow(542, 312, 568, 312, C.inkDarkMu, 4, 12);
+        drawArrow(1002, 312, 1028, 312, C.inkDarkMu, 4, 12);
+        drawArrow(1245, 407, 1245, 458, C.inkDarkMu, 4, 12);
+        drawArrow(1028, 552, 1002, 552, C.inkDarkMu, 4, 12);
+        drawArrow(568, 552, 542, 552, C.inkDarkMu, 4, 12);
+        ctx.restore();
+
+        const af = stageProgress(p, 0.65, 0.35);
+        ctx.save();
+        ctx.globalAlpha = af;
+        fillRoundRect(120, 715, 1360, 100, 12, C.darkSurf);
+        drawText('Дело №1 закрыто:  Renato Coutinho  ·  krug-druzei/id1563  ·  pacenotes/athlete/1472', 800, 776, 27, 700, C.greenHi, 'center', FONT_MONO);
+        ctx.restore();
+      }
+    }
+  ];
+
+  // --- Engine: HiDPI Responsive Canvas + Smooth Micro-Animations ---
+  let current = 0;
+  let animStart = performance.now();
+  const ANIM_MS = 650;
+  let rafId = null;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    render(performance.now());
+  }
+
+  function render(now) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const cw = canvas.width;
+    const ch = canvas.height;
+    const slide = slides[current];
+    const progress = Math.min(1, (now - animStart) / ANIM_MS);
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = slide.dark ? C.bgDark : C.bgLight;
+    ctx.fillRect(0, 0, cw, ch);
+
+    // Letterbox-free centered scale to fit virtual 1600x900 stage cleanly
+    const scale = Math.min(cw / W, ch / H);
+    const ox = (cw - W * scale) / 2;
+    const oy = (ch - H * scale) / 2;
+
+    ctx.translate(ox, oy);
+    ctx.scale(scale, scale);
+
+    slide.draw(progress);
+
+    // Subtle hairline progress bar along bottom edge (no badges or floating buttons)
+    const barW = ((current + 1) / slides.length) * W;
+    ctx.fillStyle = slide.dark ? C.lineDark : C.lineLight;
+    ctx.fillRect(0, H - 5, W, 5);
+    ctx.fillStyle = slide.dark ? C.greenHi : C.green;
+    ctx.fillRect(0, H - 5, barW, 5);
+
+    ctx.restore();
+
+    if (progress < 1) {
+      rafId = requestAnimationFrame(render);
+    } else {
+      rafId = null;
+    }
+  }
+
+  function go(idx) {
+    const next = Math.max(0, Math.min(slides.length - 1, idx));
+    if (next === current) return;
+    current = next;
+    animStart = performance.now();
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(render);
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') {
+      e.preventDefault();
+      go(current + 1);
+    } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      e.preventDefault();
+      go(current - 1);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      go(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      go(slides.length - 1);
+    }
+  });
+
+  canvas.addEventListener('click', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const relX = (e.clientX - rect.left) / rect.width;
+    if (relX < 0.25) go(current - 1);
+    else go(current + 1);
+  });
+
+  let touchX = null;
+  canvas.addEventListener('touchstart', (e) => {
+    touchX = e.changedTouches[0].clientX;
+  }, { passive: true });
+  canvas.addEventListener('touchend', (e) => {
+    if (touchX === null) return;
+    const dx = e.changedTouches[0].clientX - touchX;
+    touchX = null;
+    if (Math.abs(dx) > 40) {
+      if (dx < 0) go(current + 1);
+      else go(current - 1);
+    }
+  }, { passive: true });
+
+  window.addEventListener('resize', resize);
+  resize();
+})();
+</script>
+</body>
+</html>

@@ -110,3 +110,16 @@ python scripts/decode_dump.py evidence/05_ar8522_dump_room806.png
 export HAHATON_API_KEY="ваш_ключ"
 python scripts/verify_chain.py
 ```
+
+---
+
+## Универсальный пайплайн v2 для новых дел (`omp` + DeepSeek + Оркестратор)
+
+В папке `pipeline/` собран воспроизводимый харнесс в стиле [`karpathy/autoresearch`](https://github.com/karpathy/autoresearch) для прохождения новых дел на дешёвых/текстовых моделях с точечной эскалацией к умному оркестратору:
+
+- [`pipeline/program.md`](pipeline/program.md) — жёсткий конечный автомат (`Keep / Discard / Escalate`, бюджет `<= 15` запросов на шаг).
+- [`pipeline/tools.py`](pipeline/tools.py) — read-only CLI с «детерминированными глазами» (`diff`, `search`, `slice-day`, `inspect-profile`, `inspect-image`, `face-match`, `find-dump`, `match-mask`).
+- [`pipeline/verify.py`](pipeline/verify.py) — объективный скорер графа улик `evidence_score` с автоматическими красными флагами (`REPOST_TRAP`, `SOLO_IN_DUMP`).
+- [`pipeline/run_step.py`](pipeline/run_step.py) — контроллер `Keep / Discard / Escalate`, авто-откат `case.json` и журнал памяти [`pipeline/ledger.tsv`](pipeline/ledger.tsv).
+- [`pipeline/case.template.json`](pipeline/case.template.json) и эталон [`pipeline/case_example_case1.json`](pipeline/case_example_case1.json).
+- [`docs/methodology_presentation.html`](docs/methodology_presentation.html) — самодостаточная HTML5 Canvas презентация по методологии (22 слайда).
