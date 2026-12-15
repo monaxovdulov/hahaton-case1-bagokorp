@@ -1,0 +1,1080 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Auto-Detective v2: архитектура для слабых моделей + оркестратор</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #14171D;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="deck"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('deck');
+  const ctx = canvas.getContext('2d');
+
+  // Logical 16:9 stage (1600 x 900) — scales cleanly to any viewport without scroll
+  const W = 1600;
+  const H = 900;
+
+  // Palette: clean warm paper, high-contrast graphite, calm semantic accents (zero purple/indigo/neon)
+  const C = {
+    bgLight:   '#F6F5F0',
+    surface:   '#ECEAE2',
+    surfaceHi: '#E2DFD5',
+    bgDark:    '#14171D',
+    darkSurf:  '#1E232C',
+    ink:       '#181A1F',
+    inkMuted:  '#59606D',
+    inkLight:  '#F3F1EA',
+    inkDarkMu: '#9AA1AE',
+    green:     '#127A48',
+    greenSoft: '#DDF0E6',
+    greenHi:   '#38B878',
+    amber:     '#B86B06',
+    amberSoft: '#F6E9D2',
+    amberHi:   '#E89B2D',
+    coral:     '#C83B31',
+    coralSoft: '#F8DFDC',
+    coralHi:   '#EE6358',
+    codeBg:    '#1B1F27',
+    codeDim:   '#6F7785',
+    codeTxt:   '#ECE9E0',
+    codeKw:    '#E89B2D',
+    codeFn:    '#48C284',
+    codeNum:   '#EE7A68',
+    codeStr:   '#85C878',
+    codeBrk1:  '#E89B2D',
+    codeBrk2:  '#48C284',
+    codeBrk3:  '#EE6358',
+    lineLight: '#D5D1C5',
+    lineDark:  '#2D3442',
+  };
+
+  const FONT_SANS = '"Segoe UI", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
+  const FONT_MONO = '"Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, "SF Mono", Menlo, monospace';
+
+  function setFont(size, weight = 400, family = FONT_SANS) {
+    ctx.font = `${weight} ${size}px ${family}`;
+  }
+
+  function easeOutCubic(t) {
+    return 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+  }
+
+  function stageP(p, start, dur = 0.35) {
+    return easeOutCubic((p - start) / dur);
+  }
+
+  function fillRR(x, y, w, h, r, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.fill();
+  }
+
+  function drawText(text, x, y, size, weight, color, align = 'left', family = FONT_SANS) {
+    setFont(size, weight, family);
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(text, x, y);
+  }
+
+  function drawWrapped(text, x, y, maxW, lineH, size, weight, color, align = 'left', family = FONT_SANS) {
+    setFont(size, weight, family);
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.textBaseline = 'alphabetic';
+    const words = text.split(' ');
+    let line = '';
+    let cy = y;
+    for (let i = 0; i < words.length; i++) {
+      const test = line ? line + ' ' + words[i] : words[i];
+      if (ctx.measureText(test).width > maxW && line) {
+        ctx.fillText(line, x, cy);
+        line = words[i];
+        cy += lineH;
+      } else {
+        line = test;
+      }
+    }
+    if (line) ctx.fillText(line, x, cy);
+    return cy;
+  }
+
+  function drawArrow(x1, y1, x2, y2, color, width = 4, head = 13) {
+    const ang = Math.atan2(y2 - y1, x2 - x1);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2 - Math.cos(ang) * (head * 0.7), y2 - Math.sin(ang) * (head * 0.7));
+    ctx.stroke();
+
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - head * Math.cos(ang - 0.42), y2 - head * Math.sin(ang - 0.42));
+    ctx.lineTo(x2 - head * Math.cos(ang + 0.42), y2 - head * Math.sin(ang + 0.42));
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  const PY_KW = new Set(['def', 'for', 'in', 'if', 'return', 'and', 'or', 'not', 'else', 'elif', 'raise', 'with', 'as', 'is', 'None', 'True', 'False']);
+  const BRK_COLORS = [C.codeBrk1, C.codeBrk2, C.codeBrk3];
+
+  function drawCode(lines, x, y, w, h, fontSize = 27, hiSet = null, p = 1) {
+    fillRR(x, y, w, h, 14, C.codeBg);
+    const padX = 36;
+    const padY = 46;
+    const lineH = Math.round(fontSize * 1.54);
+
+    lines.forEach((rawLine, idx) => {
+      const ly = y + padY + idx * lineH;
+      const isHi = hiSet ? hiSet.has(idx) : true;
+      const alpha = hiSet ? (isHi ? 1.0 : 0.34) : 1.0;
+
+      if (hiSet && isHi) {
+        ctx.save();
+        ctx.globalAlpha = 0.14 * stageP(p, 0.12, 0.4);
+        fillRR(x + 12, ly - fontSize + 2, w - 24, lineH - 4, 6, C.amberHi);
+        ctx.restore();
+        fillRR(x + 12, ly - fontSize + 2, 5, lineH - 4, 2, C.amberHi);
+      }
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      let cx = x + padX;
+      let depth = 0;
+      const re = /("[^"]*"|'[^']*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|[()\[\]{}]|\s+|.)/g;
+      const tokens = rawLine.match(re) || [];
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const tok = tokens[ti];
+        let col = C.codeTxt;
+        let wt = 500;
+        if (tok === '(' || tok === '[' || tok === '{') {
+          col = BRK_COLORS[depth % BRK_COLORS.length];
+          wt = 800;
+          depth++;
+        } else if (tok === ')' || tok === ']' || tok === '}') {
+          depth = Math.max(0, depth - 1);
+          col = BRK_COLORS[depth % BRK_COLORS.length];
+          wt = 800;
+        } else if (tok.startsWith('"') || tok.startsWith("'")) {
+          col = C.codeStr;
+        } else if (/^\d/.test(tok)) {
+          col = C.codeNum;
+        } else if (PY_KW.has(tok)) {
+          col = C.codeKw;
+          wt = 700;
+        } else if (/^[A-Za-z_]/.test(tok) && tokens[ti + 1] === '(') {
+          col = C.codeFn;
+          wt = 600;
+        }
+        setFont(fontSize, wt, FONT_MONO);
+        ctx.fillStyle = col;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText(tok, cx, ly);
+        cx += ctx.measureText(tok).width;
+      }
+      ctx.restore();
+    });
+  }
+
+  // --- 23 Atomic Slides ---
+  const slides = [
+    // 1. DARK HOOK
+    {
+      dark: true,
+      draw(p) {
+        const a1 = stageP(p, 0.0, 0.42);
+        const a2 = stageP(p, 0.25, 0.42);
+        const a3 = stageP(p, 0.48, 0.38);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        drawWrapped('Умная клетка сильнее умной модели.', 140, 315 + (1 - a1) * 18, 1320, 108, 88, 800, C.inkLight);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a2;
+        fillRR(140, 480, 120, 6, 3, C.greenHi);
+        drawWrapped(
+          'Архитектура Auto-Detective v2: дешёвый DeepSeek в omp крутит 90% расследования по рецепту karpathy/autoresearch, а умная модель включается только на развилках.',
+          140, 565 + (1 - a2) * 14, 1250, 52, 33, 400, C.inkDarkMu
+        );
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a3;
+        drawText('program.md  ·  tools.py  ·  verify.py  ·  ledger.tsv', 140, 765, 27, 700, C.amberHi, 'left', FONT_MONO);
+        ctx.restore();
+      }
+    },
+
+    // 2. LIGHT: 4 FAILURE MODES OF WEAK MODELS
+    {
+      dark: false,
+      draw(p) {
+        drawText('Почему слабая модель ломается без клетки', 120, 140, 56, 800, C.ink);
+        drawText('Четыре реальных сбоя, которые мы увидели на прогонах GLM и краулеров', 120, 200, 28, 400, C.inkMuted);
+
+        const cols = [
+          { x: 120,  t: 'Туннельное зрение', col: C.coral, s: 'Вцепилась в первую приманку — и 50 ходов подгоняет факты вместо отката.' },
+          { x: 470,  t: 'Кривой код с нуля', col: C.amber, s: 'Пишет одноразовый OCR, режет правую часть таблицы и верит битым звёздочкам.' },
+          { x: 820,  t: 'Амнезия контекста', col: C.coral, s: 'Через 25 шагов забывает отброшенные ветки и сливает 30 000 запросов впустую.' },
+          { x: 1170, t: 'Слепота',           col: C.ink,   s: 'У текстового DeepSeek нет vision, а в симуляторе адреса и лица лежат в картинках.' },
+        ];
+
+        cols.forEach((c, i) => {
+          const a = stageP(p, i * 0.14, 0.36);
+          ctx.save();
+          ctx.globalAlpha = a;
+          const y = 285 + (1 - a) * 18;
+          fillRR(c.x, y, 310, 470, 14, C.surface);
+          fillRR(c.x, y, 310, 9, 4, c.col);
+          drawWrapped(c.t, c.x + 26, y + 72, 260, 38, 30, 800, c.col);
+          drawWrapped(c.s, c.x + 26, y + 185, 258, 38, 24, 500, C.ink);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 3. LIGHT: THE CORE SHIFT
+    {
+      dark: false,
+      draw(p) {
+        drawText('Не уговаривай модель думать — сузь песочницу', 120, 145, 54, 800, C.ink);
+
+        const a1 = stageP(p, 0.08, 0.38);
+        const a2 = stageP(p, 0.30, 0.38);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        fillRR(120, 245, 620, 515, 16, C.coralSoft);
+        fillRR(120, 245, 10, 515, 5, C.coral);
+        drawText('Свободный агент', 168, 320, 38, 800, C.coral);
+        const bad = [
+          'Сам придумывает 40 скриптов',
+          'Безлимитно обходит тысячи страниц',
+          'Хранит гипотезы только в чате',
+          'Сам решает «кажется, это ответ»',
+        ];
+        bad.forEach((b, idx) => drawText(b, 168, 415 + idx * 78, 27, 500, C.ink));
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a2;
+        drawArrow(758, 502, 822, 502, C.inkMuted, 5, 15);
+        fillRR(840, 245, 640, 515, 16, C.greenSoft);
+        fillRR(840, 245, 10, 515, 5, C.green);
+        drawText('Auto-Detective v2', 888, 320, 38, 800, C.green);
+        const good = [
+          'Вызывает готовые read-only утилиты',
+          'Жёсткий потолок: <= 15 запросов на шаг',
+          'Вся память в case.json + ledger.tsv',
+          'Python-скорер решает Keep или Discard',
+        ];
+        good.forEach((g, idx) => drawText(g, 888, 415 + idx * 78, 27, 600, C.ink));
+        ctx.restore();
+      }
+    },
+
+    // 4. DARK ACCENT: KARPATHY AUTORESEARCH PRINCIPLE
+    {
+      dark: true,
+      draw(p) {
+        const a1 = stageP(p, 0.0, 0.4);
+        const a2 = stageP(p, 0.28, 0.4);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        drawText('Откуда взята механика: karpathy/autoresearch', 140, 230, 32, 600, C.amberHi, 'left', FONT_MONO);
+        drawWrapped('Заморозь оценщик. Дай один файл. Зафиксируй бюджет. Откатывай провалы.', 140, 345 + (1 - a1) * 16, 1320, 96, 74, 800, C.inkLight);
+        ctx.restore();
+
+        const boxes = [
+          { x: 140,  t: 'prepare.py',  s: 'нельзя менять' },
+          { x: 475,  t: 'train.py',    s: 'одна правка' },
+          { x: 810,  t: '5 минут',     s: 'жёсткий лимит' },
+          { x: 1145, t: 'val_bpb',     s: 'Keep или Reset' },
+        ];
+        boxes.forEach((b, i) => {
+          const a = stageP(p, 0.25 + i * 0.12, 0.34);
+          ctx.save();
+          ctx.globalAlpha = a;
+          fillRR(b.x, 600, 305, 145, 12, C.darkSurf);
+          fillRR(b.x, 600, 305, 6, 3, i === 3 ? C.greenHi : C.amberHi);
+          drawText(b.t, b.x + 26, 666, 28, 700, C.inkLight, 'left', FONT_MONO);
+          drawText(b.s, b.x + 26, 712, 23, 400, C.inkDarkMu);
+          if (i < 3) drawArrow(b.x + 312, 672, b.x + 330, 672, C.inkDarkMu, 3, 10);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 5. LIGHT: 1-TO-1 MAPPING
+    {
+      dark: false,
+      draw(p) {
+        drawText('Прямой перенос на расследование в «Мини-вебе»', 120, 135, 52, 800, C.ink);
+
+        const pairs = [
+          ['prepare.py  (read-only)', 'tools.py + verify.py  (read-only)', 'Готовый CV, декодер дампов и честный скорер'],
+          ['train.py  (1 файл)',      'case.json  (1 граф фактов)',        'Единственный файл, который правит DeepSeek'],
+          ['Бюджет 5 минут',          '<= 15 HTTP-запросов на гипотезу',   'Физический запрет на brute-force'],
+          ['results.tsv',             'ledger.tsv',                        'Журнал отброшенных тупиков вне контекста'],
+          ['val_bpb  (ниже = лучше)', 'evidence_score  (0..14 + штрафы)',  'Решение принимает Python, а не LLM'],
+        ];
+
+        pairs.forEach(([l, r, sub], i) => {
+          const a = stageP(p, i * 0.12, 0.34);
+          const y = 215 + i * 124;
+          ctx.save();
+          ctx.globalAlpha = a;
+          fillRR(120, y, 420, 96, 12, C.surface);
+          drawText(l, 150, y + 58, 25, 700, C.inkMuted, 'left', FONT_MONO);
+
+          drawArrow(558, y + 48, 622, y + 48, C.green, 4, 13);
+
+          fillRR(640, y, 840, 96, 12, i === 4 ? C.greenSoft : C.surface);
+          fillRR(640, y, 8, 96, 4, i === 4 ? C.green : C.amber);
+          drawText(r, 674, y + 43, 25, 800, i === 4 ? C.green : C.ink, 'left', FONT_MONO);
+          drawText(sub, 674, y + 78, 22, 400, C.inkMuted);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 6. LIGHT: TWO-TIER INTELLIGENCE SPLIT
+    {
+      dark: false,
+      draw(p) {
+        drawText('Двухуровневая связка: рабочий + оркестратор', 120, 140, 54, 800, C.ink);
+        drawText('Дорогая модель не тратит токены на обход страниц, а слабая — не принимает финальных догадок', 120, 198, 27, 400, C.inkMuted);
+
+        const a1 = stageP(p, 0.08, 0.38);
+        const a2 = stageP(p, 0.32, 0.38);
+
+        // Worker tier
+        ctx.save();
+        ctx.globalAlpha = a1;
+        fillRR(120, 265, 650, 500, 16, C.surface);
+        fillRR(120, 265, 650, 10, 5, C.amber);
+        drawText('Исполнитель: omp + DeepSeek', 165, 340, 34, 800, C.amber);
+        drawText('90% шагов · копеечная стоимость', 165, 384, 24, 600, C.inkMuted);
+        const wItems = [
+          'Читает ledger.tsv и case.json',
+          'Выбирает 1 гипотезу из очереди',
+          'Запускает 1 команду tools.py (<= 15 reqs)',
+          'Проверяет результат через run_step.py',
+          'При ESCALATE пишет handoff.md и ждёт',
+        ];
+        wItems.forEach((t, idx) => drawText(t, 165, 460 + idx * 60, 25, 500, C.ink));
+        ctx.restore();
+
+        // Orchestrator tier
+        ctx.save();
+        ctx.globalAlpha = a2;
+        drawArrow(784, 470, 846, 470, C.coral, 4, 13);
+        drawText('handoff.md', 815, 450, 18, 700, C.coral, 'center', FONT_MONO);
+        drawArrow(846, 565, 784, 565, C.green, 4, 13);
+        drawText('новый курс', 815, 600, 18, 700, C.green, 'center');
+
+        fillRR(860, 265, 620, 500, 16, C.greenSoft);
+        fillRR(860, 265, 620, 10, 5, C.green);
+        drawText('Оркестратор: сильная модель', 905, 340, 34, 800, C.green);
+        drawText('1–2 точечных хода на всё дело', 905, 384, 24, 600, C.green);
+        const oItems = [
+          'Разбирает 20 строк handoff.md',
+          'Смотрит глазами спорные картинки',
+          'Снимает неочевидные ловушки',
+          'Дописывает новый ридер в tools.py',
+          'Возвращает управление DeepSeek',
+        ];
+        oItems.forEach((t, idx) => drawText(t, 905, 460 + idx * 60, 25, 600, C.ink));
+        ctx.restore();
+      }
+    },
+
+    // 7. LIGHT: THE 5 FILES OF THE SANDBOX
+    {
+      dark: false,
+      draw(p) {
+        drawText('Вся папка pipeline/ — пять чётких ролей', 120, 140, 54, 800, C.ink);
+
+        const zones = [
+          { x: 120, y: 230, w: 430, h: 520, col: C.ink,   bg: C.surface,   title: 'Заморожено (read-only)', files: [
+            ['program.md', 'правила цикла и эскалации'],
+            ['tools.py',   'CLI с бюджетом и CV-глазами'],
+            ['verify.py',  'скорер evidence_score'],
+            ['run_step.py','контроллер Keep / Discard'],
+          ]},
+          { x: 585, y: 230, w: 430, h: 520, col: C.amber, bg: C.amberSoft, title: 'Редактирует DeepSeek', files: [
+            ['case.json',  'текущий граф гипотез и улик'],
+            ['handoff.md', '20 строк при ESCALATE'],
+          ]},
+          { x: 1050, y: 230, w: 430, h: 520, col: C.green, bg: C.greenSoft, title: 'Автоматическая память', files: [
+            ['ledger.tsv',       'журнал всех попыток'],
+            ['.case.best.json',  'бейзлайн для отката'],
+            ['cache/',           'дисковый кэш HTTP'],
+          ]},
+        ];
+
+        zones.forEach((z, i) => {
+          const a = stageP(p, i * 0.16, 0.36);
+          ctx.save();
+          ctx.globalAlpha = a;
+          fillRR(z.x, z.y, z.w, z.h, 16, z.bg);
+          fillRR(z.x, z.y, z.w, 9, 4, z.col);
+          drawText(z.title, z.x + 28, z.y + 66, 29, 800, z.col);
+          z.files.forEach(([fn, desc], idx) => {
+            const yy = z.y + 135 + idx * 95;
+            drawText(fn, z.x + 28, yy, 25, 700, C.ink, 'left', FONT_MONO);
+            drawText(desc, z.x + 28, yy + 34, 22, 400, C.inkMuted);
+          });
+          ctx.restore();
+        });
+      }
+    },
+
+    // 8. DARK ACCENT: HARD BUDGET GUARD
+    {
+      dark: true,
+      draw(p) {
+        const a1 = stageP(p, 0.0, 0.4);
+        const a2 = stageP(p, 0.28, 0.4);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        drawText('Почему промпт «будь экономным» не работает', 140, 245, 34, 600, C.coralHi);
+        drawWrapped('Ограничение бюджета должно жить в Python, а не в промпте', 140, 365 + (1 - a1) * 16, 1300, 98, 78, 800, C.inkLight);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a2;
+        drawWrapped(
+          'На 16-м сетевом запросе клиент сам бросает BudgetExceeded и останавливает команду. Попадания в дисковый кэш бесплатны и лимит не тратят.',
+          140, 615, 1220, 50, 33, 400, C.inkDarkMu
+        );
+        ctx.restore();
+      }
+    },
+
+    // 9. LIGHT: CODE STEP 1 — BUDGET CLIENT
+    {
+      dark: false,
+      draw(p) {
+        drawText('Жёсткий предохранитель сетевого бюджета в tools.py', 120, 128, 48, 800, C.ink);
+        drawText('Кэш проверяется первым; на превышении лимита команда принудительно обрывается', 120, 182, 26, 400, C.inkMuted);
+
+        const code = [
+          'def fetch(self, url):',
+          '    if os.path.exists(cache_path(url)):',
+          '        self.cache_hits += 1',
+          '        return read_cache(url)',
+          '    if self.net_requests >= self.max_net_requests:',
+          '        raise BudgetExceeded("Cap reached: narrow by date/ID")',
+          '    sleep_rate_limit(1.1)',
+          '    self.net_requests += 1',
+          '    return download_and_cache(url)',
+        ];
+        drawCode(code, 120, 230, 1360, 500, 28, new Set([4, 5]), p);
+
+        drawText('По умолчанию max_net_requests = 15 — цикл физически не может разрастись в 30 000 запросов.', 120, 795, 26, 500, C.green);
+      }
+    },
+
+    // 10. LIGHT: DETERMINISTIC EYES FOR TEXT-ONLY MODELS
+    {
+      dark: false,
+      draw(p) {
+        drawText('«Детерминированные глаза» для текстового DeepSeek', 120, 140, 52, 800, C.ink);
+        drawText('Синтетические картинки симулятора легко раскладываются в чистый JSON без Vision LLM', 120, 198, 27, 400, C.inkMuted);
+
+        const routes = [
+          { y: 265, cond: 'w / h > 1.8',             kind: 'boarding_pass', col: C.amber, out: 'OCR → номер рейса, пассажир, дата' },
+          { y: 405, cond: 'шапка + светлая сетка',   kind: 'tracker_map',   col: C.coral, out: 'OCR → адрес зелёного маркера старта' },
+          { y: 545, cond: 'ровный фон > 72%',        kind: 'leak_dump',     col: C.green, out: 'deskew + cw → длины масок + пары комнат' },
+          { y: 685, cond: 'обычное фото / аватар',   kind: 'photo_scene',   col: C.ink,   out: 'OCR вывески + face-match по кропу головы' },
+        ];
+
+        routes.forEach((r, i) => {
+          const a = stageP(p, i * 0.14, 0.35);
+          ctx.save();
+          ctx.globalAlpha = a;
+          fillRR(120, r.y, 355, 104, 12, C.surface);
+          drawText(r.cond, 148, r.y + 62, 24, 700, C.ink, 'left', FONT_MONO);
+
+          drawArrow(490, r.y + 52, 548, r.y + 52, r.col, 4, 12);
+
+          fillRR(565, r.y, 275, 104, 12, C.codeBg);
+          drawText(r.kind, 702, r.y + 62, 24, 700, r.col === C.ink ? C.inkLight : (r.col === C.green ? C.greenHi : (r.col === C.amber ? C.amberHi : C.coralHi)), 'center', FONT_MONO);
+
+          drawArrow(855, r.y + 52, 913, r.y + 52, r.col, 4, 12);
+
+          fillRR(930, r.y, 550, 104, 12, C.surface);
+          fillRR(930, r.y, 8, 104, 4, r.col);
+          drawText(r.out, 962, r.y + 62, 25, 600, C.ink);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 11. LIGHT: CODE STEP 2 — IMAGE CLASSIFIER
+    {
+      dark: false,
+      draw(p) {
+        drawText('Классификатор типа картинки в 10 строк OpenCV', 120, 128, 48, 800, C.ink);
+        drawText('Выбирает нужный обработчик автоматически — DeepSeek даже не гадает, что на фото', 120, 182, 26, 400, C.inkMuted);
+
+        const code = [
+          'def classify_image(im):',
+          '    h, w = im.shape[:2]',
+          '    if w / max(1, h) > 1.8:',
+          '        return "boarding_pass"',
+          '    if 580 <= w <= 700 and im[:35].std() < 65:',
+          '        return "tracker_map"',
+          '    gray = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)',
+          '    bg_ratio = np.mean(np.abs(gray - np.median(gray)) < 18)',
+          '    if h >= 600 and bg_ratio > 0.72:',
+          '        return "leak_dump"',
+          '    return "photo_scene"',
+        ];
+        drawCode(code, 120, 225, 1360, 565, 26, new Set([2, 3, 4, 5, 8, 9]), p);
+      }
+    },
+
+    // 12. LIGHT: CODE STEP 3 — FACE MATCH WITHOUT VISION LLM
+    {
+      dark: false,
+      draw(p) {
+        drawText('Поиск одинакового лица в LAB-пространстве', 120, 128, 48, 800, C.ink);
+        drawText('Текстовый DeepSeek сравнивает лицо с юбилея со всеми фото дня /den/2026-02-19/', 120, 182, 26, 400, C.inkMuted);
+
+        const code = [
+          'for scale in (0.65, 0.78, 0.90, 1.0, 1.12, 1.25):',
+          '    t_rs = cv2.resize(tmpl_lab, (int(tw * scale), int(th * scale)))',
+          '    rL = cv2.matchTemplate(im_lab[:, :, 0], t_rs[:, :, 0], cv2.TM_CCOEFF_NORMED)',
+          '    rA = cv2.matchTemplate(im_lab[:, :, 1], t_rs[:, :, 1], cv2.TM_CCOEFF_NORMED)',
+          '    rB = cv2.matchTemplate(im_lab[:, :, 2], t_rs[:, :, 2], cv2.TM_CCOEFF_NORMED)',
+          '    score = (0.55 * rL + 0.225 * rA + 0.225 * rB).max()',
+        ];
+        drawCode(code, 120, 235, 1360, 390, 26, new Set([2, 3, 4, 5]), p);
+
+        const a = stageP(p, 0.35, 0.35);
+        ctx.save();
+        ctx.globalAlpha = a;
+        fillRR(120, 670, 1360, 120, 12, C.greenSoft);
+        fillRR(120, 670, 8, 120, 4, C.green);
+        drawText('На выходе для DeepSeek — одна чистая строка JSON:', 156, 718, 24, 600, C.green);
+        drawText('{"file": "olesya_id2178_4.jpg", "score": 0.96}  vs  чужие фото < 0.40', 156, 762, 25, 700, C.ink, 'left', FONT_MONO);
+        ctx.restore();
+      }
+    },
+
+    // 13. LIGHT: CLEAN JSON CONTRACT
+    {
+      dark: false,
+      draw(p) {
+        drawText('Модель не читает сырой HTML — только сжатый JSON', 120, 140, 50, 800, C.ink);
+        drawText('Экономия контекстного окна в 20–40 раз резко повышает точность слабой модели', 120, 196, 27, 400, C.inkMuted);
+
+        const a1 = stageP(p, 0.08, 0.38);
+        const a2 = stageP(p, 0.30, 0.38);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        fillRR(120, 265, 500, 485, 14, C.coralSoft);
+        drawText('Сырой ответ веба', 160, 335, 32, 800, C.coral);
+        drawText('40 000 байт HTML и CSS', 160, 405, 26, 600, C.ink);
+        drawText('60 мусорных fuzzy-совпадений', 160, 465, 26, 500, C.ink);
+        drawText('бинарные JPG без метаданных', 160, 525, 26, 500, C.ink);
+        drawText('→ контекст забит за 4 хода', 160, 635, 26, 700, C.coral);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a2;
+        drawArrow(640, 507, 715, 507, C.green, 5, 15);
+        const outJson = [
+          '{',
+          '  "target": "bagokorp",',
+          '  "unique_200_routes": ["/rukovodstvo/", "/novosti/1/"],',
+          '  "extracted": {',
+          '    "system_ids": ["AR8522"],',
+          '    "flights": ["KB 262"]',
+          '  },',
+          '  "shared_pairs": [{"rows": [10, 11], "room_sim": 0.97}],',
+          '  "net_requests": 8',
+          '}',
+        ];
+        drawCode(outJson, 735, 265, 745, 485, 22, new Set([2, 4, 5, 7]), p);
+        ctx.restore();
+      }
+    },
+
+    // 14. DARK ACCENT: OBJECTIVE METRIC
+    {
+      dark: true,
+      draw(p) {
+        const a1 = stageP(p, 0.0, 0.4);
+        const a2 = stageP(p, 0.28, 0.4);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        drawText('Главный секрет verify.py', 140, 250, 36, 600, C.greenHi);
+        drawWrapped('Не верь словам модели. Считай баллы доказательств в Python.', 140, 370 + (1 - a1) * 16, 1300, 98, 78, 800, C.inkLight);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a2;
+        drawWrapped(
+          'verify.py не знает правильного ответа — но умеет проверять структуру графа: первоисточник по дате, наличие пары в сливе, валидность URL и минимум 3 независимых модальности.',
+          140, 620, 1240, 50, 32, 400, C.inkDarkMu
+        );
+        ctx.restore();
+      }
+    },
+
+    // 15. LIGHT: EVIDENCE SCORE BREAKDOWN
+    {
+      dark: false,
+      draw(p) {
+        drawText('Из чего складывается evidence_score (0..14)', 120, 135, 52, 800, C.ink);
+        drawText('Порог сдачи SOLVED: не меньше 12 баллов, 0 красных флагов и >= 3 модальности', 120, 192, 26, 400, C.inkMuted);
+
+        const items = [
+          ['+1', 'Дифференциальный аудит',   'цель проверена против >= 2 случайных аналогов', 1],
+          ['+2', 'Первоисточник по дате',    'дата поста цели <= даты события на первоисточнике', 2],
+          ['+2', 'Якоря маршрута + System ID','минимум 2 URL-якоря и валидный код вида XX1234', 2],
+          ['+3', 'Пара в сливе',             'в декодированном дампе room_sim >= 0.92', 3],
+          ['+3', 'Снятие коллизии тёзок',    'ровно 1 подтверждённый кандидат со 2-й модальностью', 3],
+          ['+3', 'Кросс-платформенная связка','face_sim >= 0.72 между двумя личными страницами', 3],
+        ];
+
+        items.forEach(([pts, name, desc, weight], i) => {
+          const a = stageP(p, i * 0.1, 0.34);
+          const y = 240 + i * 96;
+          ctx.save();
+          ctx.globalAlpha = a;
+          fillRR(120, y, 86, 74, 10, weight === 3 ? C.greenSoft : C.amberSoft);
+          drawText(pts, 163, y + 49, 32, 800, weight === 3 ? C.green : C.amber, 'center', FONT_MONO);
+
+          fillRR(226, y, 1254, 74, 10, C.surface);
+          drawText(name, 256, y + 47, 26, 700, C.ink);
+          drawText(desc, 680, y + 47, 23, 400, C.inkMuted);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 16. LIGHT: AUTOMATIC RED-FLAG PENALTIES
+    {
+      dark: false,
+      draw(p) {
+        drawText('Штрафы, которые автоматически убивают ловушки', 120, 140, 52, 800, C.ink);
+        drawText('Даже если DeepSeek убедил себя в неверном ответе — скорер принудительно сбросит ветку', 120, 198, 27, 400, C.inkMuted);
+
+        const flags = [
+          { y: 265, code: 'REPOST_TRAP   (-5)',        desc: 'Обнаружен более ранний оригинал той же фотографии у другого профиля → немедленный DISCARD (ловит «фейковую Веру»).' },
+          { y: 445, code: 'SOLO_IN_DUMP  (-4)',        desc: 'Маска цели найдена в дампе, но она одна в комнате без пары → запрещено подтягивать соседа по датам (ловит ложный IL8416).' },
+          { y: 625, code: 'NO_SECOND_MODALITY',        desc: 'Кандидат выбран без подтверждения второй модальностью (картой, лицом или телефоном) → блокирует сдачу (ловит «Михаила Добровича»).' },
+        ];
+
+        flags.forEach((f, i) => {
+          const a = stageP(p, i * 0.16, 0.36);
+          ctx.save();
+          ctx.globalAlpha = a;
+          const yy = f.y + (1 - a) * 14;
+          fillRR(120, yy, 1360, 148, 14, C.coralSoft);
+          fillRR(120, yy, 10, 148, 5, C.coral);
+          drawText(f.code, 162, yy + 55, 30, 800, C.coral, 'left', FONT_MONO);
+          drawWrapped(f.desc, 162, yy + 100, 1260, 34, 24, 500, C.ink);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 17. LIGHT: CODE STEP 4 — OBJECTIVE VERIFIER
+    {
+      dark: false,
+      draw(p) {
+        drawText('Как verify.py выносит вердикт без участия LLM', 120, 128, 48, 800, C.ink);
+        drawText('Ловушки немедленно переводят шаг в DISCARD_TRAP; сдача разрешена только при тройном замке', 120, 182, 26, 400, C.inkMuted);
+
+        const code = [
+          'if le.get("is_solo_in_dump"):',
+          '    score -= 4;  red_flags.append("SOLO_IN_DUMP")',
+          'elif le.get("is_pair_confirmed") and float(le.get("room_sim", 0)) >= 0.92:',
+          '    score += 3;  modalities.add("leak_dump_pair")',
+          '',
+          'if score >= 12 and not red_flags and len(modalities) >= 3 and ans_valid:',
+          '    decision = "SOLVED"',
+          'elif "REPOST_TRAP" in red_flags or "SOLO_IN_DUMP" in red_flags:',
+          '    decision = "DISCARD_TRAP"',
+        ];
+        drawCode(code, 120, 230, 1360, 520, 26, new Set([0, 1, 5, 6, 7, 8]), p);
+      }
+    },
+
+    // 18. LIGHT: EXTERNAL MEMORY LEDGER.TSV
+    {
+      dark: false,
+      draw(p) {
+        drawText('Внешняя память: таблица ledger.tsv', 120, 135, 54, 800, C.ink);
+        drawText('10 строк вместо 100 000 токенов истории чата — модель не забывает отброшенные тупики', 120, 192, 27, 400, C.inkMuted);
+
+        fillRR(120, 245, 1360, 500, 16, C.codeBg);
+
+        const lines = [
+          { t: 'STEP  HYP   DECISION   SCORE  REQS  FLAGS          DESCRIPTION', kind: 'hdr' },
+          { t: '0     BASE  INIT           0     0  -              Пустой шаблон case.json', kind: 'dim' },
+          { t: '1     H01   KEEP           1     8  -              diff: /rukovodstvo/ и /novosti/1/', kind: 'keep' },
+          { t: '2     H02   DISCARD       -4     9  SOLO_IN_DUMP   Приманка: одна в номере 326', kind: 'disc' },
+          { t: '3     H03   KEEP           5    11  -              Срез /den/19.02: найден оригинал', kind: 'keep' },
+          { t: '4     H04   KEEP           8     9  -              Рейс KB 262 → Tucano Dourado (AR8522)', kind: 'keep' },
+          { t: '5     H05   SOLVED        14    10  -              Дамп 806 + карта старта + лицо', kind: 'solv' },
+        ];
+
+        lines.forEach((ln, i) => {
+          const a = stageP(p, i * 0.1, 0.34);
+          const yy = 315 + i * 62;
+          ctx.save();
+          ctx.globalAlpha = a;
+          if (ln.kind === 'disc') {
+            fillRR(140, yy - 32, 1320, 48, 6, 'rgba(238,99,88,0.16)');
+            fillRR(140, yy - 32, 6, 48, 3, C.coralHi);
+          } else if (ln.kind === 'solv') {
+            fillRR(140, yy - 32, 1320, 48, 6, 'rgba(56,184,120,0.18)');
+            fillRR(140, yy - 32, 6, 48, 3, C.greenHi);
+          }
+          const col = ln.kind === 'hdr' ? C.amberHi
+            : ln.kind === 'disc' ? C.coralHi
+            : ln.kind === 'solv' ? C.greenHi
+            : ln.kind === 'keep' ? C.inkLight : C.codeDim;
+          drawText(ln.t, 165, yy, 23, ln.kind === 'hdr' || ln.kind === 'solv' ? 700 : 500, col, 'left', FONT_MONO);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 19. LIGHT: CODE STEP 5 — KEEP / DISCARD / ESCALATE
+    {
+      dark: false,
+      draw(p) {
+        drawText('Авто-откат и эскалация в run_step.py', 120, 128, 48, 800, C.ink);
+        drawText('Если балл не вырос — case.json возвращается к лучшей точке; 2 провала подряд будят оркестратора', 120, 182, 25, 400, C.inkMuted);
+
+        const code = [
+          'if cur_eval["decision"] == "SOLVED":',
+          '    action = "SOLVED";  shutil.copy(case_path, best_path)',
+          'elif cur_eval["decision"] == "DISCARD_TRAP" or new_score <= best_score:',
+          '    action = "DISCARD"; shutil.copy(best_path, case_path)',
+          'else:',
+          '    action = "KEEP";    shutil.copy(case_path, best_path)',
+          '',
+          'escalate = (last_two == ["DISCARD", "DISCARD"]) or is_trap',
+          'append_ledger(step_num, hyp, action, new_score, reqs, flags)',
+        ];
+        drawCode(code, 120, 230, 1360, 520, 26, new Set([2, 3, 7]), p);
+      }
+    },
+
+    // 20. DARK ACCENT: WHEN SMART ORCHESTRATOR WAKES UP
+    {
+      dark: true,
+      draw(p) {
+        const a1 = stageP(p, 0.0, 0.38);
+        ctx.save();
+        ctx.globalAlpha = a1;
+        drawText('Протокол эскалации', 140, 210, 34, 600, C.amberHi);
+        drawText('Когда включается умная модель', 140, 295, 68, 800, C.inkLight);
+        ctx.restore();
+
+        const triggers = [
+          { x: 140,  n: '01', col: C.coralHi, t: 'Два DISCARD подряд', s: 'DeepSeek упёрся в стену — пора сменить класс гипотез.' },
+          { x: 590,  n: '02', col: C.amberHi, t: 'Ловушка или спорное фото', s: 'Сработал REPOST_TRAP / SOLO_IN_DUMP или face_sim в зоне 0.60–0.80.' },
+          { x: 1040, n: '03', col: C.greenHi, t: 'Новая механика дела', s: 'Нужен новый ридер (например, телефон или клиника) — оркестратор дописывает 1 функцию в tools.py.' },
+        ];
+
+        triggers.forEach((tr, i) => {
+          const a = stageP(p, 0.22 + i * 0.14, 0.36);
+          ctx.save();
+          ctx.globalAlpha = a;
+          fillRR(tr.x, 385, 410, 355, 14, C.darkSurf);
+          fillRR(tr.x, 385, 410, 7, 3, tr.col);
+          drawText(tr.n, tr.x + 30, 465, 46, 800, tr.col, 'left', FONT_MONO);
+          drawWrapped(tr.t, tr.x + 30, 530, 350, 38, 30, 800, C.inkLight);
+          drawWrapped(tr.s, tr.x + 30, 625, 350, 34, 23, 400, C.inkDarkMu);
+          ctx.restore();
+        });
+      }
+    },
+
+    // 21. LIGHT: FULL ASSEMBLED LOOP CODE
+    {
+      dark: false,
+      draw(p) {
+        drawText('Целый цикл шага: от CLI-вызова до Keep / Escalate', 120, 118, 46, 800, C.ink);
+
+        const code = [
+          'def execute_iteration(hyp_id, tool_cmd, budget=15):',
+          '    evidence = run_readonly_tool(tool_cmd, max_net_requests=budget)',
+          '    patch_case_json("pipeline/case.json", evidence)',
+          '    report = verify.evaluate_case(load_json("pipeline/case.json"))',
+          '    if report["decision"] == "SOLVED":',
+          '        save_best(); log_ledger(hyp_id, "SOLVED", report); return "SOLVED"',
+          '    if report["decision"] == "DISCARD_TRAP" or report["evidence_score"] <= best_score():',
+          '        restore_best(); log_ledger(hyp_id, "DISCARD", report)',
+          '        if two_consecutive_discards() or report["decision"] == "DISCARD_TRAP":',
+          '            write_handoff_md(report); return "ESCALATE"',
+          '        return "DISCARD"',
+          '    save_best(); log_ledger(hyp_id, "KEEP", report); return "KEEP"',
+        ];
+        drawCode(code, 120, 155, 1360, 625, 24, null, p);
+
+        drawText('Ни одна часть оценки или отката не зависит от честности LLM — всё замкнуто в детерминированный Python.', 120, 838, 25, 500, C.inkMuted);
+      }
+    },
+
+    // 22. LIGHT: COMPLETE ARCHITECTURE MAP
+    {
+      dark: false,
+      draw(p) {
+        drawText('Карта всей системы Auto-Detective v2', 120, 128, 52, 800, C.ink);
+
+        const a1 = stageP(p, 0.05, 0.35);
+        const a2 = stageP(p, 0.25, 0.35);
+        const a3 = stageP(p, 0.45, 0.35);
+
+        // Top row: program.md -> omp + DeepSeek -> tools.py -> Mini-Web
+        ctx.save();
+        ctx.globalAlpha = a1;
+        fillRR(120, 200, 270, 140, 12, C.surface);
+        drawText('program.md', 255, 260, 27, 800, C.ink, 'center', FONT_MONO);
+        drawText('правила цикла', 255, 302, 21, 400, C.inkMuted, 'center');
+
+        drawArrow(402, 270, 456, 270, C.inkMuted, 4, 12);
+
+        fillRR(468, 200, 340, 140, 12, C.amberSoft);
+        fillRR(468, 200, 340, 7, 3, C.amber);
+        drawText('omp + DeepSeek', 638, 262, 29, 800, C.amber, 'center');
+        drawText('выбирает 1 гипотезу', 638, 304, 21, 500, C.ink, 'center');
+
+        drawArrow(820, 270, 876, 270, C.amber, 4, 12);
+
+        fillRR(888, 200, 300, 140, 12, C.surface);
+        fillRR(888, 200, 300, 7, 3, C.ink);
+        drawText('tools.py', 1038, 260, 28, 800, C.ink, 'center', FONT_MONO);
+        drawText('<=15 reqs + CV → JSON', 1038, 302, 20, 500, C.inkMuted, 'center');
+
+        drawArrow(1200, 270, 1254, 270, C.inkMuted, 4, 12);
+
+        fillRR(1266, 200, 214, 140, 12, C.codeBg);
+        drawText('Мини-веб', 1373, 265, 26, 700, C.inkLight, 'center');
+        drawText('+ cache/', 1373, 304, 21, 500, C.greenHi, 'center', FONT_MONO);
+        ctx.restore();
+
+        // Middle row: case.json -> verify.py -> run_step.py -> ledger.tsv
+        ctx.save();
+        ctx.globalAlpha = a2;
+        drawArrow(638, 352, 638, 430, C.amber, 4, 12);
+
+        fillRR(468, 442, 340, 140, 12, C.amberSoft);
+        drawText('case.json', 638, 502, 28, 800, C.ink, 'center', FONT_MONO);
+        drawText('граф улик (1 файл)', 638, 544, 21, 500, C.inkMuted, 'center');
+
+        drawArrow(820, 512, 876, 512, C.green, 4, 12);
+
+        fillRR(888, 442, 265, 140, 12, C.greenSoft);
+        fillRR(888, 442, 265, 7, 3, C.green);
+        drawText('verify.py', 1020, 502, 28, 800, C.green, 'center', FONT_MONO);
+        drawText('score + red_flags', 1020, 544, 20, 600, C.ink, 'center');
+
+        drawArrow(1165, 512, 1218, 512, C.green, 4, 12);
+
+        fillRR(1230, 442, 250, 140, 12, C.greenSoft);
+        drawText('run_step.py', 1355, 502, 26, 800, C.green, 'center', FONT_MONO);
+        drawText('Keep / Discard', 1355, 544, 20, 600, C.ink, 'center');
+
+        fillRR(120, 442, 270, 140, 12, C.surface);
+        drawText('ledger.tsv', 255, 502, 27, 800, C.ink, 'center', FONT_MONO);
+        drawText('память попыток', 255, 544, 21, 400, C.inkMuted, 'center');
+        drawArrow(255, 430, 255, 352, C.inkMuted, 3, 11);
+        ctx.restore();
+
+        // Bottom row: Escalation to Smart Orchestrator
+        ctx.save();
+        ctx.globalAlpha = a3;
+        drawArrow(1355, 594, 1355, 678, C.coral, 4, 12);
+        fillRR(468, 690, 1012, 125, 14, C.coralSoft);
+        fillRR(468, 690, 10, 125, 5, C.coral);
+        drawText('ESCALATE → pipeline/handoff.md → Умный оркестратор', 508, 745, 30, 800, C.coral);
+        drawText('Разбирает тупик / спорное фото или дописывает 1 ридер в tools.py → возвращает цикл DeepSeek', 508, 788, 22, 500, C.ink);
+        ctx.restore();
+      }
+    },
+
+    // 23. DARK CLOSING: READY FOR CASE #2
+    {
+      dark: true,
+      draw(p) {
+        const a1 = stageP(p, 0.0, 0.38);
+        const a2 = stageP(p, 0.25, 0.4);
+        const a3 = stageP(p, 0.52, 0.38);
+
+        ctx.save();
+        ctx.globalAlpha = a1;
+        drawText('Запуск на новом деле (Дело №2)', 140, 175, 56, 800, C.inkLight);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a2;
+        const cmds = [
+          'cp pipeline/case.template.json pipeline/case.json',
+          'export HAHATON_API_KEY="<личный_ключ>"',
+        ];
+        drawCode(cmds, 140, 235, 1320, 175, 28, new Set([0, 1]), p);
+
+        fillRR(140, 445, 640, 130, 12, C.darkSurf);
+        fillRR(140, 445, 8, 130, 4, C.amberHi);
+        drawText('В omp (DeepSeek):', 176, 495, 24, 700, C.amberHi);
+        drawText('«Следуй pipeline/program.md, решай Дело №2»', 176, 540, 24, 500, C.inkLight);
+
+        fillRR(820, 445, 640, 130, 12, C.darkSurf);
+        fillRR(820, 445, 8, 130, 4, C.coralHi);
+        drawText('При ESCALATE:', 856, 495, 24, 700, C.coralHi);
+        drawText('передай pipeline/handoff.md умному оркестратору', 856, 540, 24, 500, C.inkLight);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = a3;
+        fillRR(140, 640, 110, 6, 3, C.greenHi);
+        drawText('Дисциплина цикла > размер модели.', 140, 735, 64, 800, C.greenHi);
+        drawText('github.com/monaxovdulov/hahaton-case1-bagokorp', 140, 805, 26, 600, C.inkDarkMu, 'left', FONT_MONO);
+        ctx.restore();
+      }
+    }
+  ];
+
+  // --- Engine: HiDPI Responsive Canvas + Smooth Micro-Animations ---
+  let current = 0;
+  let animStart = performance.now();
+  const ANIM_MS = 650;
+  let rafId = null;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    render(performance.now());
+  }
+
+  function render(now) {
+    const cw = canvas.width;
+    const ch = canvas.height;
+    const slide = slides[current];
+    const progress = Math.min(1, (now - animStart) / ANIM_MS);
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = slide.dark ? C.bgDark : C.bgLight;
+    ctx.fillRect(0, 0, cw, ch);
+
+    const scale = Math.min(cw / W, ch / H);
+    const ox = (cw - W * scale) / 2;
+    const oy = (ch - H * scale) / 2;
+
+    ctx.translate(ox, oy);
+    ctx.scale(scale, scale);
+
+    slide.draw(progress);
+
+    // Subtle hairline progress bar at bottom edge (no badges or floating buttons)
+    const barW = ((current + 1) / slides.length) * W;
+    ctx.fillStyle = slide.dark ? C.lineDark : C.lineLight;
+    ctx.fillRect(0, H - 5, W, 5);
+    ctx.fillStyle = slide.dark ? C.greenHi : C.green;
+    ctx.fillRect(0, H - 5, barW, 5);
+
+    ctx.restore();
+
+    if (progress < 1) {
+      rafId = requestAnimationFrame(render);
+    } else {
+      rafId = null;
+    }
+  }
+
+  function go(idx) {
+    const next = Math.max(0, Math.min(slides.length - 1, idx));
+    if (next === current) return;
+    current = next;
+    animStart = performance.now();
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(render);
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') {
+      e.preventDefault();
+      go(current + 1);
+    } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      e.preventDefault();
+      go(current - 1);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      go(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      go(slides.length - 1);
+    }
+  });
+
+  canvas.addEventListener('click', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const relX = (e.clientX - rect.left) / rect.width;
+    if (relX < 0.25) go(current - 1);
+    else go(current + 1);
+  });
+
+  let touchX = null;
+  canvas.addEventListener('touchstart', (e) => {
+    touchX = e.changedTouches[0].clientX;
+  }, { passive: true });
+  canvas.addEventListener('touchend', (e) => {
+    if (touchX === null) return;
+    const dx = e.changedTouches[0].clientX - touchX;
+    touchX = null;
+    if (Math.abs(dx) > 40) {
+      if (dx < 0) go(current + 1);
+      else go(current - 1);
+    }
+  }, { passive: true });
+
+  window.addEventListener('resize', resize);
+  resize();
+})();
+</script>
+</body>
+</html>
